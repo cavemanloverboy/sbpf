@@ -154,7 +154,6 @@ const ANCHOR_CALL_UNSUPPORTED_INSTRUCTION: usize = 11;
 const ANCHOR_EXTERNAL_FUNCTION_CALL: usize = 12;
 const ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE: usize = 13;
 const ANCHOR_INTERNAL_FUNCTION_CALL_REG: usize = 14;
-const ANCHOR_FIRST_ATTEMPT_SUCCESS: usize = 15;
 const ANCHOR_TRANSLATE_MEMORY_ADDRESS: usize = 23;
 const ANCHOR_REFRESH_DIRECT_ACCESS: usize = 35;
 const ANCHOR_COUNT: usize = 36; // Update me when adding or removing anchors
@@ -1206,9 +1205,11 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             }
         }
 
-        // Restore registers from stack
-        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP,
-            if stack_arguments % 2 != 0 { stack_arguments + 1 } else { stack_arguments } * 8, None));
+        // Drop the stack arguments (and their alignment padding), if there were any
+        if stack_arguments != 0 {
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP,
+                if stack_arguments % 2 != 0 { stack_arguments + 1 } else { stack_arguments } * 8, None));
+        }
 
         // Overwrite saved registers with return values.
         for (src, dst) in [RAX, RDX].iter().zip(result_regs) {
@@ -1451,12 +1452,8 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             None => {}
         }
 
-        if self.should_sanitize_constant(offset) {
-            self.emit_sanitized_load_immediate(REGISTER_SCRATCH, offset);
-        } else {
-            self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, offset));
-        }
-        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, base, REGISTER_SCRATCH, None));
+        // REGISTER_SCRATCH = vm_addr;
+        self.emit_vm_address(base, offset);
 
         let anchor_base = match value {
             Some(StoreValue::Register(_reg)) => 4,
@@ -1845,11 +1842,24 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_ins(X86Instruction::pop(REGISTER_MAP[0]));
         self.emit_ins(X86Instruction::jump_reg(RSP, Some(X86IndirectAccess::OffsetIndexShift(-24, RSP, 0)))); // Tail call to host_target_address
 
-        self.set_anchor(ANCHOR_FIRST_ATTEMPT_SUCCESS);
-        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 32, None)); // RSP += 32
-        self.emit_ins(X86Instruction::return_near());
-
         // Translates a vm memory address to a host memory address
+        //
+        // Inputs: vm_addr in REGISTER_SCRATCH, guest pc in [RSP-8] (after the call pushed the return address),
+        //         value to store (if any) in [RSP-16].
+        // Outputs: loaded value (if any) in REGISTER_SCRATCH.
+        //
+        // Only the registers which are live in JIT code and which the SysV ABI lets the callee clobber
+        // are saved around the first attempt: The six caller saved guest registers, the VM pointer and
+        // the instruction meter. REGISTER_SCRATCH (the vm_addr) is saved once for the second attempt.
+        // Stack layout during the first attempt (X = RSP at entry, which is 16 byte aligned):
+        //   [X]    return address
+        //   [X-8]  guest pc
+        //   [X-16] value to store
+        //   [X-24] padding
+        //   [X-32] vm_addr
+        //   [X-40] .. [X-96] FIRST_ATTEMPT_SAVED_REGISTERS
+        const FIRST_ATTEMPT_SAVED_REGISTERS: [X86Register; 8] = [RAX, RCX, RDX, RSI, RDI, R8, R9, R10];
+        debug_assert!(CALLER_SAVED_REGISTERS.iter().all(|reg| *reg == REGISTER_SCRATCH || FIRST_ATTEMPT_SAVED_REGISTERS.contains(reg)));
         let lower_key = self.immediate_value_key as i32 as i64;
         for (anchor_base, len) in &[
             (0, 1i32), (0, 2i32), (0, 4i32), (0, 8i32),
@@ -1860,29 +1870,58 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             self.set_anchor(ANCHOR_TRANSLATE_MEMORY_ADDRESS + target_offset);
             self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3B, REGISTER_INSTRUCTION_METER, RSP, Some(X86IndirectAccess::OffsetIndexShift(-8, RSP, 0)))); // cmp REGISTER_INSTRUCTION_METER, pc (on rsp);
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
-            // skip over the two slots pushed by the caller, we'll pop them before returning
+            if *anchor_base == 8 {
+                // Second half of emit_sanitized_load_immediate(stack_slot_of_value_to_store, constant)
+                self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, lower_key, Some(X86IndirectAccess::OffsetIndexShift(-16, RSP, 0))));
+            }
+            // skip over the two slots written by the caller (and one of padding), we'll pop them before returning
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 24, None)); // RSP -= 24
+            // Keep the vm_addr for the second attempt
+            self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
+            for reg in FIRST_ATTEMPT_SAVED_REGISTERS.iter() {
+                self.emit_ins(X86Instruction::push(*reg, None));
+            }
+            let value_slot = X86IndirectAccess::OffsetIndexShift(8 * (FIRST_ATTEMPT_SAVED_REGISTERS.len() as i32 + 2), RSP, 0);
             // call MemoryMapping::(load|store)_first_attempt, which returns whether it succeeded in RAX
-            // (and the loaded value in RDX.) Keep the vm_addr for the second attempt and free up RAX.
+            // (and the loaded value in RDX.)
+            let first_attempt = match (*anchor_base == 0, len) {
+                (true, 1) => MemoryMapping::load_first_attempt::<u8> as *const u8 as i64,
+                (true, 2) => MemoryMapping::load_first_attempt::<u16> as *const u8 as i64,
+                (true, 4) => MemoryMapping::load_first_attempt::<u32> as *const u8 as i64,
+                (true, 8) => MemoryMapping::load_first_attempt::<u64> as *const u8 as i64,
+                (false, 1) => MemoryMapping::store_first_attempt::<u8> as *const u8 as i64,
+                (false, 2) => MemoryMapping::store_first_attempt::<u16> as *const u8 as i64,
+                (false, 4) => MemoryMapping::store_first_attempt::<u32> as *const u8 as i64,
+                (false, 8) => MemoryMapping::store_first_attempt::<u64> as *const u8 as i64,
+                _ => unreachable!()
+            };
             if *anchor_base == 0 { // AccessType::Load
-                let load = match len {
-                    1 => MemoryMapping::load_first_attempt::<u8> as *const u8 as i64,
-                    2 => MemoryMapping::load_first_attempt::<u16> as *const u8 as i64,
-                    4 => MemoryMapping::load_first_attempt::<u32> as *const u8 as i64,
-                    8 => MemoryMapping::load_first_attempt::<u64> as *const u8 as i64,
-                    _ => unreachable!()
-                };
-                self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
-                self.emit_ins(X86Instruction::push(REGISTER_MAP[0], None));
-                self.emit_rust_call(Value::Constant64(load, false), &[
-                    Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
-                    Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
-                ], &[REGISTER_MAP[0], REGISTER_SCRATCH]);
-                self.emit_ins(X86Instruction::test(OperandSize::S8, REGISTER_MAP[0], REGISTER_MAP[0], None));
-                self.emit_ins(X86Instruction::pop(REGISTER_MAP[0])); // Leaves the flags alone
-                self.emit_ins(X86Instruction::conditional_jump_immediate(0x85, self.relative_to_anchor(ANCHOR_FIRST_ATTEMPT_SUCCESS, 6)));
-                self.emit_ins(X86Instruction::pop(REGISTER_SCRATCH));
-                self.emit_instruction_meter_to_vm(Value::RegisterIndirect(RSP, 16, false));
+                self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, ARGUMENT_REGISTERS[1]));
+            } else { // AccessType::Store
+                self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, ARGUMENT_REGISTERS[2]));
+                self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, ARGUMENT_REGISTERS[1], value_slot));
+            }
+            self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, ARGUMENT_REGISTERS[0], X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping))));
+            self.emit_ins(X86Instruction::load_immediate(RAX, first_attempt));
+            self.emit_ins(X86Instruction::call_reg(RAX, None));
+            if *anchor_base == 0 { // AccessType::Load
+                // Hand the loaded value back in REGISTER_SCRATCH
+                self.emit_ins(X86Instruction::mov(OperandSize::S64, RDX, REGISTER_SCRATCH));
+            }
+            self.emit_ins(X86Instruction::test(OperandSize::S8, RAX, RAX, None));
+            for reg in FIRST_ATTEMPT_SAVED_REGISTERS.iter().rev() {
+                self.emit_ins(X86Instruction::pop(*reg)); // Leaves the flags alone
+            }
+            let second_attempt_jump = self.emit_forward_conditional_jump(0x84);
+            // First attempt succeeded
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 32, None)); // RSP += 32
+            self.emit_ins(X86Instruction::return_near());
+
+            // First attempt failed
+            self.resolve_forward_jump(second_attempt_jump);
+            self.emit_ins(X86Instruction::pop(REGISTER_SCRATCH));
+            self.emit_instruction_meter_to_vm(Value::RegisterIndirect(RSP, 16, false));
+            if *anchor_base == 0 { // AccessType::Load
                 let load = match len {
                     1 => MemoryMapping::load_second_attempt::<u8, C> as *const u8 as i64,
                     2 => MemoryMapping::load_second_attempt::<u16, C> as *const u8 as i64,
@@ -1895,32 +1934,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
                 ], &[]);
-                self.emit_refresh_direct_access_if_stale();
-                self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             } else { // AccessType::Store
-                if *anchor_base == 8 {
-                    // Second half of emit_sanitized_load_immediate(stack_slot_of_value_to_store, constant)
-                    self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, lower_key, Some(X86IndirectAccess::OffsetIndexShift(8, RSP, 0))));
-                }
-                let store = match len {
-                    1 => MemoryMapping::store_first_attempt::<u8> as *const u8 as i64,
-                    2 => MemoryMapping::store_first_attempt::<u16> as *const u8 as i64,
-                    4 => MemoryMapping::store_first_attempt::<u32> as *const u8 as i64,
-                    8 => MemoryMapping::store_first_attempt::<u64> as *const u8 as i64,
-                    _ => unreachable!()
-                };
-                self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
-                self.emit_ins(X86Instruction::push(REGISTER_MAP[0], None));
-                self.emit_rust_call(Value::Constant64(store, false), &[
-                    Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
-                    Argument { index: 1, value: Value::RegisterIndirect(RSP, 96, false) },
-                    Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
-                ], &[REGISTER_MAP[0]]);
-                self.emit_ins(X86Instruction::test(OperandSize::S8, REGISTER_MAP[0], REGISTER_MAP[0], None));
-                self.emit_ins(X86Instruction::pop(REGISTER_MAP[0])); // Leaves the flags alone
-                self.emit_ins(X86Instruction::conditional_jump_immediate(0x85, self.relative_to_anchor(ANCHOR_FIRST_ATTEMPT_SUCCESS, 6)));
-                self.emit_ins(X86Instruction::pop(REGISTER_SCRATCH));
-                self.emit_instruction_meter_to_vm(Value::RegisterIndirect(RSP, 16, false));
                 let store = match len {
                     1 => MemoryMapping::store_second_attempt::<u8, C> as *const u8 as i64,
                     2 => MemoryMapping::store_second_attempt::<u16, C> as *const u8 as i64,
@@ -1934,9 +1948,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     Argument { index: 1, value: Value::RegisterIndirect(RSP, 80, false) },
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
                 ], &[]);
-                self.emit_refresh_direct_access_if_stale();
-                self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             }
+            // The access violation handler might have changed the memory mapping
+            self.emit_refresh_direct_access_if_stale();
+            self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
 
             // Throw error if the result indicates one
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 16, None)); // RSP += 16
@@ -1973,6 +1988,25 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         let skip_jump_distance = self.offset_in_text_section - skip_jump_end;
         assert!(skip_jump_distance <= i8::MAX as usize);
         self.result.text_section_mut()[skip_jump_end - 1] = skip_jump_distance as u8;
+    }
+
+    /// Emits a conditional jump to a location which is emitted later in the same subroutine
+    ///
+    /// Returns the handle to pass to [Self::resolve_forward_jump].
+    fn emit_forward_conditional_jump(&mut self, opcode: u8) -> usize {
+        // The instruction is 6 bytes long, a noop might be inserted behind it
+        let instruction_end = self.offset_in_text_section + 6;
+        self.emit_ins(X86Instruction::conditional_jump_immediate(opcode, 0));
+        instruction_end
+    }
+
+    /// Binds a jump emitted by [Self::emit_forward_conditional_jump] to the current location
+    fn resolve_forward_jump(&mut self, instruction_end: usize) {
+        let offset_value = (self.offset_in_text_section - instruction_end) as i32;
+        unsafe {
+            let ptr = self.result.text_section_mut().as_mut_ptr().add(instruction_end - mem::size_of::<i32>());
+            ptr::write_unaligned(ptr.cast::<i32>(), offset_value);
+        }
     }
 
     fn set_anchor(&mut self, anchor: usize) {

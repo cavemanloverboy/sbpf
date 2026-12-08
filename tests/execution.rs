@@ -6259,3 +6259,380 @@ fn test_direct_access_region_changed_by_access_violation_handler() {
         assert_ok(result, expected, &source);
     }
 }
+
+// Interpreter vs JIT parity for every instruction meter budget
+
+/// What is compared between the interpreter and the JIT in [`sweep_budgets`].
+#[derive(Debug, PartialEq)]
+struct SweepOutcome {
+    instruction_count: u64,
+    result: String,
+    final_pc: u64,
+    due_insn_count: u64,
+    call_depth: u64,
+    input: Vec<u8>,
+}
+
+/// Runs `source` in the interpreter and in the JIT with every budget in `0..=max_budget` and
+/// requires that both agree on the result, the consumed instructions, the final pc, the call
+/// depth and the contents of the input region.
+///
+/// With `handler_cost` the input region is read-only and an access violation handler which
+/// consumes that many instructions redirects it to a writable copy.
+///
+/// Returns the result at `max_budget`.
+fn sweep_budgets(
+    source: &str,
+    config: Config,
+    input: &[u8],
+    handler_cost: Option<u64>,
+    max_budget: u64,
+) -> String {
+    use solana_sbpf::vm::{CallFrame, ExecutionMode};
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut loader = BuiltinProgram::new_loader(config.clone());
+    test_syscall_asm!(register, loader, "bpf_syscall_string" => test_syscalls::SyscallString);
+    test_syscall_asm!(register, loader, "bpf_syscall_u64" => test_syscalls::SyscallU64);
+    let executable = assemble::<TestContextObject>(source, Arc::new(loader)).unwrap();
+    executable.verify::<RequisiteVerifier>().unwrap();
+    executable.jit_compile().unwrap();
+    let run = |budget: u64, mut mode: ExecutionMode| {
+        let mut input = input.to_vec();
+        let copy = Rc::new(RefCell::new(input.clone()));
+        let mut context_object = TestContextObject::new(budget);
+        let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
+        let (region, handler): (_, Option<solana_sbpf::memory_region::AccessViolationHandler>) =
+            if let Some(handler_cost) = handler_cost {
+                let mut region = MemoryRegion::new(&raw const input[..], ebpf::MM_INPUT_START);
+                region.access_violation_handler_payload = Some(0);
+                let copy = copy.clone();
+                (
+                    region,
+                    Some(Box::new(move |context_object, region, _, _, _, _| {
+                        context_object.consume(handler_cost);
+                        // SAFETY: `copy` is kept alive for as long as the mapping is.
+                        unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
+                    })),
+                )
+            } else {
+                (
+                    MemoryRegion::new(&raw mut input[..], ebpf::MM_INPUT_START),
+                    None,
+                )
+            };
+        create_vm!(
+            vm,
+            &executable,
+            &mut context_object,
+            stack,
+            heap,
+            vec![region],
+            handler
+        );
+        let (instruction_count, result) =
+            vm.execute_program(&executable, &mut mode, &mut call_frames);
+        let outcome = SweepOutcome {
+            instruction_count,
+            result: format!("{result:?}"),
+            final_pc: vm.registers[11],
+            due_insn_count: vm.due_insn_count,
+            call_depth: vm.call_depth,
+            input: if handler_cost.is_some() {
+                copy.borrow().clone()
+            } else {
+                input.clone()
+            },
+        };
+        drop(vm);
+        outcome
+    };
+    let mut last = String::new();
+    for budget in 0..=max_budget {
+        let interpreter = run(budget, ExecutionMode::Interpreted);
+        let jit = run(budget, ExecutionMode::Jit);
+        assert_eq!(
+            interpreter,
+            jit,
+            "interpreter and JIT diverged with budget {budget} in {:?}\n{source}",
+            executable.get_sbpf_version(),
+        );
+        assert!(interpreter.instruction_count <= budget);
+        last = interpreter.result;
+    }
+    last
+}
+
+fn single_version_config(sbpf_version: SBPFVersion, config: &Config) -> Config {
+    Config {
+        enabled_sbpf_versions: sbpf_version..=sbpf_version,
+        ..config.clone()
+    }
+}
+
+/// The configurations the JIT emits different code for
+fn sweep_configs() -> Vec<Config> {
+    let mut configs = Vec::new();
+    for &sbpf_version in SBPFVersion::ALL {
+        for sanitize_user_provided_values in [false, true] {
+            for instruction_meter_checkpoint_distance in [3, 10000] {
+                configs.push(single_version_config(
+                    sbpf_version,
+                    &Config {
+                        max_call_depth: 5,
+                        sanitize_user_provided_values,
+                        instruction_meter_checkpoint_distance,
+                        ..Config::default()
+                    },
+                ));
+            }
+        }
+    }
+    configs
+}
+
+#[test]
+fn test_budget_sweep_call_depth() {
+    for config in sweep_configs() {
+        let max_call_depth = config.max_call_depth as u8;
+        // `function_foo` is entered `input[0] + 1` times nested
+        for nested in 0..=max_call_depth {
+            for source in [
+                "
+                add64 r10, 0
+                ldxb r1, [r1]
+                call function_foo
+                add64 r0, 1
+                exit
+                function_foo:
+                add64 r10, 0
+                mov64 r6, r1
+                jeq r1, 0, +2
+                add64 r1, -1
+                call function_foo
+                add64 r0, r6
+                exit",
+                "
+                add64 r10, 0
+                ldxb r1, [r1]
+                mov64 r8, 0x1
+                lsh64 r8, 0x20
+                or64 r8, 0x40
+                callx r8
+                add64 r0, 1
+                exit
+                function_foo:
+                add64 r10, 0
+                mov64 r6, r1
+                jeq r1, 0, +2
+                add64 r1, -1
+                callx r8
+                add64 r0, r6
+                exit",
+            ] {
+                let result = sweep_budgets(
+                    source,
+                    config.clone(),
+                    &[nested],
+                    None,
+                    8 * max_call_depth as u64 + 16,
+                );
+                // The call which would make the depth reach `max_call_depth` is the one which fails
+                if nested + 1 < max_call_depth {
+                    let sum = (0..=nested as u64).sum::<u64>() + 1;
+                    assert_eq!(result, format!("{:?}", ProgramResult::Ok(sum)));
+                } else {
+                    assert_eq!(
+                        result,
+                        format!("{:?}", ProgramResult::Err(EbpfError::CallDepthExceeded))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_budget_sweep_branches() {
+    // Taken and not taken, forward and backward, near and far (more than 256 instructions away,
+    // which makes the instruction meter adjustment a large constant) branches.
+    let filler = "add64 r0, 0x7\n".repeat(300);
+    let source = format!(
+        "
+        add64 r10, 0
+        mov64 r0, 0
+        mov64 r1, 0
+        add64 r1, 1
+        jgt r1, 3, +307
+        jeq r1, 2, +1
+        add64 r0, 1
+        jne r1, 0x12345678, +300
+        {filler}
+        jsgt r1, 100, +2
+        jset r1, 1, +2
+        ja +1
+        add64 r0, 100
+        jlt r1, 6, -310
+        jge r0, 0x100, +1
+        exit
+        ja -313
+        "
+    );
+    for config in sweep_configs() {
+        let result = sweep_budgets(&source, config, &[], None, 80);
+        assert!(result.starts_with("Ok("), "{}", result);
+    }
+}
+
+#[test]
+fn test_budget_sweep_memory() {
+    for config in sweep_configs() {
+        for (last, error) in [
+            ("ldxdw r0, [r6+0x400]", true),
+            ("ldxb r0, [r6-1]", true),
+            ("stxw [r6+0x3fd], r0", true),
+            ("stdw [r6+0x3f9], 0x12345678", true),
+            ("stb [r6+0x3ff], 0x12", false),
+            ("ldxdw r0, [r6+0x3f8]", false),
+        ] {
+            let source = format!(
+                "
+                add64 r10, 0
+                mov64 r6, r1
+                stb [r6], 0x11
+                sth [r6+2], 0x2233
+                stw [r6+4], 0x44556677
+                stdw [r6+8], 0x1234
+                stxb [r6+0x10], r6
+                stxh [r6+0x12], r10
+                stxw [r6+0x14], r6
+                stxdw [r6+0x18], r10
+                ldxb r0, [r6]
+                ldxh r2, [r6+2]
+                ldxw r3, [r6+4]
+                ldxdw r4, [r6+8]
+                stxdw [r10-8], r4
+                stxw [r10-0x200], r3
+                ldxw r5, [r10-0x200]
+                ldxdw r7, [r6+0x300]
+                stdw [r6+0x308], 0x7fffffff
+                mov64 r12, r6
+                add64 r12, 0x100
+                ldxb r8, [r12-0x100]
+                ldxh r9, [r12-0x80]
+                add64 r0, r2
+                add64 r0, r3
+                add64 r0, r4
+                add64 r0, r5
+                add64 r0, r7
+                add64 r0, r8
+                add64 r0, r9
+                {last}
+                exit"
+            )
+            .replace("r12", "r7");
+            let input = (0..0x400).map(|i| i as u8).collect::<Vec<u8>>();
+            let result = sweep_budgets(&source, config.clone(), &input, None, 36);
+            assert_eq!(result.contains("AccessViolation"), error, "{}", result);
+            assert_eq!(result.starts_with("Ok("), !error, "{}", result);
+        }
+    }
+}
+
+#[test]
+fn test_budget_sweep_access_violation_handler() {
+    for config in sweep_configs() {
+        for handler_cost in [0, 1, 5] {
+            let result = sweep_budgets(
+                "
+                add64 r10, 0
+                mov64 r6, r1
+                ldxb r2, [r6+2]
+                stb [r6], 7
+                ldxb r0, [r6]
+                stxb [r6+1], r2
+                ldxb r1, [r6+1]
+                add64 r0, r1
+                jeq r0, 10, +1
+                mov64 r0, 0
+                ldxb r1, [r6+8]
+                exit",
+                config.clone(),
+                &[0, 0, 3, 0, 0, 0, 0, 0],
+                Some(handler_cost),
+                20,
+            );
+            assert!(result.contains("AccessViolation"), "{}", result);
+        }
+    }
+}
+
+#[test]
+fn test_budget_sweep_syscall() {
+    for config in sweep_configs() {
+        for (len, error) in [(5, false), (0x1000, true)] {
+            let source = format!(
+                "
+                add64 r10, 0
+                mov64 r6, r1
+                mov64 r2, 0x5
+                mov64 r3, 0x33
+                mov64 r4, 0x44
+                mov64 r5, 0x55
+                syscall bpf_syscall_string
+                add64 r0, r1
+                add64 r0, r2
+                add64 r0, r3
+                add64 r0, r4
+                add64 r0, r5
+                call function_foo
+                exit
+                function_foo:
+                add64 r10, 0
+                mov64 r7, r0
+                syscall bpf_syscall_u64
+                mov64 r1, r6
+                mov64 r2, {len}
+                syscall bpf_syscall_string
+                add64 r0, r7
+                exit"
+            );
+            let result = sweep_budgets(&source, config.clone(), b"Hello", None, 26);
+            assert_eq!(result.contains("AccessViolation"), error, "{}", result);
+            assert_eq!(result.starts_with("Ok("), !error, "{}", result);
+        }
+    }
+}
+
+#[test]
+fn test_budget_sweep_callx_errors() {
+    for config in sweep_configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        // Outside of the text section, and (with lddw) into the second half of an lddw
+        let mut targets = vec![("0x100", "CallOutsideTextSegment")];
+        let lddw = if sbpf_version.disable_lddw() {
+            "mov64 r3, 1\nmov64 r3, 2"
+        } else {
+            targets.push(("0x20", "UnsupportedInstruction"));
+            "lddw r3, 0x1122334455667788"
+        };
+        for (target, error) in targets {
+            let source = format!(
+                "
+                add64 r10, 0
+                mov64 r8, 0x1
+                lsh64 r8, 0x20
+                {lddw}
+                or64 r8, {target}
+                call function_foo
+                exit
+                function_foo:
+                add64 r10, 0
+                callx r8
+                exit"
+            );
+            let result = sweep_budgets(&source, config.clone(), &[], None, 14);
+            assert!(result.contains(error), "{}", result);
+        }
+    }
+}
