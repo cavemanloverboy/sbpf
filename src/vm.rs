@@ -292,6 +292,9 @@ pub enum RuntimeEnvironmentSlot {
     /// [DirectAccess::mapping_generation]
     DirectMappingGeneration = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
         + offset_of!(DirectAccess, mapping_generation)) as isize,
+    /// [DirectAccess::stack_host_delta]
+    DirectStackHostDelta = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, stack_host_delta)) as isize,
 }
 
 /// What the JIT compiled code knows about the stack and the heap region of the
@@ -309,6 +312,27 @@ pub enum RuntimeEnvironmentSlot {
 /// then its host address is `stack_host_start + (vm_addr - stack_vm_start)`. The heap fields
 /// are relative to the stack ones, because the compiled code tests the heap right after the
 /// stack with the same scratch register.
+///
+/// # Stack frames without bounds checks
+///
+/// In the SBPF versions with fixed size stack frames in which a program can not write the frame
+/// pointer `r10` (everything but [`SBPFVersion::manual_stack_frame_bump`]), the compiled code
+/// accesses `[r10 + offset]` with `-stack_frame_size <= offset` and `offset + len <= 0` at the
+/// host address `stack_host_delta + r10 + offset` without any check. That is sound as long as
+/// - the frame pointer is `MM_STACK_START + stack_frame_size * n` for a `n` in
+///   `1..=max_call_depth`. [`EbpfVm::new`] starts with `n = 1`, every call adds one after
+///   making sure that the call depth stays below `max_call_depth`, and every return restores
+///   the value of the caller. [`EbpfVm::execute_program`] checks that the frame pointer and
+///   call depth it is entered with leave enough room.
+/// - the mapping has a writable region at `MM_STACK_START` which is at least
+///   [`Config::stack_size`] (`stack_frame_size * max_call_depth`) bytes long: a conforming
+///   stack. [`EbpfVm::execute_program`] does not enter compiled code which relies on that
+///   without one: [`ExecutionMode::PreferJit`] falls back to the interpreter and
+///   [`ExecutionMode::Jit`] returns [`EbpfError::InvalidMemoryRegion`]. Should a built-in
+///   function or the access violation handler take the conforming stack away while such code
+///   is running, the program is stopped with [`EbpfError::InvalidMemoryRegion`] right when
+///   they return (instead of running on into the first failing access as it would in the
+///   interpreter).
 #[repr(C)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DirectAccess {
@@ -327,6 +351,14 @@ pub struct DirectAccess {
     pub heap_host_offset: u64,
     /// [`MemoryMapping::generation`] of the state of the mapping this was derived from
     pub mapping_generation: u64,
+    /// Host address of the first byte of the stack region minus [`ebpf::MM_STACK_START`]
+    ///
+    /// Only meaningful with a conforming stack.
+    pub stack_host_delta: u64,
+    /// Length of the stack region which can be accessed directly
+    stack_len: u64,
+    /// Length of the stack region the running compiled code relies on (zero if it does not)
+    required_stack_len: u64,
     /// Where the stack region was found in the mapping the last time
     stack_index_hint: usize,
     /// Where the heap region was found in the mapping the last time
@@ -496,6 +528,65 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
         direct_access.heap_limits = DirectAccess::limits(heap_len);
         direct_access.heap_host_offset = heap_host_start.wrapping_sub(stack_host_start);
         direct_access.mapping_generation = mapping.generation();
+        direct_access.stack_host_delta = stack_host_start.wrapping_sub(ebpf::MM_STACK_START);
+        direct_access.stack_len = stack_len;
+    }
+
+    /// Does the mapping have the stack region which the running compiled code relies on?
+    ///
+    /// See [`DirectAccess`]. On failure the index of the region in question is returned.
+    fn check_conforming_stack(&self) -> Result<(), usize> {
+        if self.direct_access.stack_len >= self.direct_access.required_stack_len {
+            Ok(())
+        } else {
+            Err(self.direct_access.stack_index_hint)
+        }
+    }
+
+    /// Prepares the VM for entering `compiled_program`, or tells why it must not be entered.
+    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+    fn prepare_direct_access(
+        &mut self,
+        executable: &Executable<C>,
+        compiled_program: &crate::program::JitProgram,
+    ) -> Result<(), EbpfError> {
+        self.direct_access.required_stack_len = 0;
+        self.refresh_direct_access();
+        if compiled_program.direct_stack_frames {
+            let config = executable.get_config();
+            let stack_frame_size = config.stack_frame_size as u64;
+            let max_call_depth = config.max_call_depth as u64;
+            // The frames which the program can still enter must end inside of the stack: The
+            // frame pointer is at the end of frame number `frame` (counted from one) and
+            // `max_call_depth - 1 - call_depth` more nested calls are possible. The compiled
+            // code compares the lower half of the call depth only.
+            let remaining_calls = if self.call_depth < max_call_depth {
+                max_call_depth
+                    .saturating_sub(1)
+                    .saturating_sub(self.call_depth)
+            } else if self.call_depth < u32::MAX as u64 {
+                0
+            } else {
+                u64::MAX
+            };
+            let frame_pointer_offset =
+                self.registers[ebpf::FRAME_PTR_REG].wrapping_sub(ebpf::MM_STACK_START);
+            let frame = frame_pointer_offset
+                .checked_div(stack_frame_size)
+                .unwrap_or(0);
+            if frame_pointer_offset.checked_rem(stack_frame_size) != Some(0)
+                || frame == 0
+                || frame.saturating_add(remaining_calls) > max_call_depth
+            {
+                return Err(EbpfError::InvalidMemoryRegion(
+                    self.direct_access.stack_index_hint,
+                ));
+            }
+            self.direct_access.required_stack_len = config.stack_size() as u64;
+            self.check_conforming_stack()
+                .map_err(EbpfError::InvalidMemoryRegion)?;
+        }
+        Ok(())
     }
 
     /// [`Self::refresh_direct_access`] for JIT compiled code, which calls this when it finds
@@ -513,6 +604,13 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 .unwrap()
         };
         vm.refresh_direct_access();
+        if let Err(index) = vm.check_conforming_stack() {
+            // The compiled code can not go on. It tests the result of the built-in function or
+            // access violation handler which got us here next.
+            if let ProgramResult::Ok(_) = vm.program_result {
+                vm.program_result = ProgramResult::Err(EbpfError::InvalidMemoryRegion(index));
+            }
+        }
     }
 
     /// Execute the program
@@ -523,6 +621,12 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     /// It is required to provide `call_frames` when executing in interpreted mode.
     /// `call_frames` must be large enough to hold the executable config's `max_call_depth`
     /// frames.
+    ///
+    /// JIT compiled code of the SBPF versions with fixed size stack frames accesses its stack
+    /// frames without bounds checks and thus is only entered if the memory mapping has a
+    /// conforming stack region, see [`DirectAccess`]. Otherwise [`ExecutionMode::PreferJit`]
+    /// falls back to the interpreter and [`ExecutionMode::Jit`] returns
+    /// [`EbpfError::InvalidMemoryRegion`] without executing anything.
     ///
     /// Returns the instruction meter count (CUs) and the execution result of the program.
     pub fn execute_program(
@@ -551,13 +655,19 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
                 ExecutionMode::PreferJit => {
                     if let Some(compiled_program) = executable.get_compiled_program() {
-                        *mode = ExecutionMode::Jit;
-                        self.refresh_direct_access();
-                        break 'execute compiled_program.invoke(
-                            executable.get_config(),
-                            self,
-                            self.registers,
-                        );
+                        // Without the stack region the compiled code relies on, see
+                        // `DirectAccess`, the interpreter has to do
+                        if self
+                            .prepare_direct_access(executable, &compiled_program)
+                            .is_ok()
+                        {
+                            *mode = ExecutionMode::Jit;
+                            break 'execute compiled_program.invoke(
+                                executable.get_config(),
+                                self,
+                                self.registers,
+                            );
+                        }
                     }
                 }
                 #[cfg(not(all(
@@ -573,7 +683,9 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                         return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
                     };
                     *mode = ExecutionMode::Jit;
-                    self.refresh_direct_access();
+                    if let Err(err) = self.prepare_direct_access(executable, &compiled_program) {
+                        return (0, ProgramResult::Err(err));
+                    }
                     break 'execute compiled_program.invoke(
                         executable.get_config(),
                         self,
@@ -773,5 +885,6 @@ mod tests {
             direct_access.mapping_generation,
             DirectMappingGeneration
         );
+        check_slot!(env, direct_access.stack_host_delta, DirectStackHostDelta);
     }
 }

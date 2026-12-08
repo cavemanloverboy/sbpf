@@ -326,7 +326,16 @@ pub struct JitCompiler<'a, C: ContextObject> {
     diversification_rng: SmallRng,
     stopwatch_is_active: bool,
     slow_path_stubs: Vec<SlowPathStub>,
+    direct_stack_frames: bool,
 }
+
+/// The largest distance below the frame pointer which is accessed without bounds checks
+///
+/// The offset of such an access ends up in the machine code as is (not blinded like the other
+/// user provided offsets). It is a negative displacement of at most this magnitude, which leaves
+/// the program 12 bits to choose, in line with [`JitCompiler::should_sanitize_constant`] letting
+/// through 9 bits anyway.
+const MAX_DIRECT_STACK_FRAME_OFFSET: i64 = 4096;
 
 #[rustfmt::skip]
 impl<'a, C: ContextObject> JitCompiler<'a, C> {
@@ -381,7 +390,38 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             diversification_rng,
             stopwatch_is_active: false,
             slow_path_stubs: vec![],
+            direct_stack_frames: Self::frame_pointer_is_invariant(executable),
         })
+    }
+
+    /// Can the stack frames be accessed without bounds checks? See [`crate::vm::DirectAccess`].
+    ///
+    /// That takes fixed size stack frames and a program which does not write the frame pointer.
+    /// The verifier rejects such programs in the SBPF versions with fixed size stack frames,
+    /// but this does not rely on the executable having been verified.
+    fn frame_pointer_is_invariant(executable: &Executable<C>) -> bool {
+        let sbpf_version = executable.get_sbpf_version();
+        let config = executable.get_config();
+        let (_program_vm_addr, program) = executable.get_text_bytes();
+        if sbpf_version.manual_stack_frame_bump() || config.stack_frame_size == 0 || config.max_call_depth == 0 || config.max_call_depth > i32::MAX as usize {
+            return false;
+        }
+        let mut pc = 0;
+        while (pc + 1) * ebpf::INSN_SIZE <= program.len() {
+            let insn = ebpf::get_insn_unchecked(program, pc);
+            // Stores and jumps (including calls and exit) only read their dst register
+            let reads_dst_only = match insn.opc & ebpf::BPF_CLS_MASK {
+                ebpf::BPF_ST | ebpf::BPF_STX => !sbpf_version.move_memory_instruction_classes(),
+                ebpf::BPF_JMP64 => true,
+                ebpf::BPF_JMP32 => sbpf_version.enable_jmp32(),
+                _ => false,
+            };
+            if insn.dst as usize == FRAME_PTR_REG && !reads_dst_only {
+                return false;
+            }
+            pc += if insn.opc == ebpf::LD_DW_IMM && !sbpf_version.disable_lddw() { 2 } else { 1 };
+        }
+        true
     }
 
     /// Compiles the given executable, consuming the compiler
@@ -864,7 +904,9 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         }
 
         self.resolve_jumps();
-        self.result.seal(self.offset_in_text_section)
+        let mut program = self.result.seal(self.offset_in_text_section)?;
+        program.direct_stack_frames = self.direct_stack_frames;
+        Ok(program)
     }
 
     /// Some user provided constants can skip sanitization, returns `false` for those
@@ -1249,7 +1291,11 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
     /// existed (see [`Self::emit_checked_address_translation`]) and thus behaves the same in
     /// every aspect: errors, access violation handler and all the other regions.
     ///
-    /// The inline path does not validate the instruction meter (the checked path does). That
+    /// Before that, accesses relative to the frame pointer which are statically known to be
+    /// inside of the current stack frame are emitted without any check at all if
+    /// [`Self::frame_pointer_is_invariant`].
+    ///
+    /// The inline paths do not validate the instruction meter (the checked path does). That
     /// can not be observed in the result, the instruction count or the reported pc: a program
     /// which runs out of budget inside a linear run of instructions still stops with
     /// `ExceededMaxInstructions` at the next branch, call, exit, syscall, exception, checked
@@ -1281,6 +1327,19 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         if matches!(value, Some(StoreValue::Constant(constant)) if constant != constant as i32 as i64) {
             // Can not be encoded as a sign extended 32 bit immediate
             self.emit_checked_address_translation(self.pc, dst, base, offset, len, value);
+            return;
+        }
+        if self.direct_stack_frames
+            && base == REGISTER_MAP[FRAME_PTR_REG]
+            && offset >= -(self.config.stack_frame_size as i64).min(MAX_DIRECT_STACK_FRAME_OFFSET)
+            && offset + len as i64 <= 0
+        {
+            // The access is inside of the current stack frame, which is inside of the stack
+            // region no matter what the program does, see vm.direct_access.
+            // REGISTER_SCRATCH = direct_access.stack_host_delta;
+            self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectStackHostDelta))));
+            // [REGISTER_SCRATCH + REGISTER_MAP[FRAME_PTR_REG] + offset]
+            self.emit_direct_access(dst, value, size, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(offset as i32, REGISTER_MAP[FRAME_PTR_REG], 0));
             return;
         }
         let limit_offset = len.trailing_zeros() as i32 * mem::size_of::<u64>() as i32;

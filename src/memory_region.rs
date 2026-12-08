@@ -935,6 +935,7 @@ impl MemoryMapping {
                     return NONE;
                 }
                 let index = vm_start.wrapping_shr(bits) as usize;
+                *index_hint = index;
                 let Some(region) = inner.regions.get(index) else {
                     return NONE;
                 };

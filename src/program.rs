@@ -378,6 +378,7 @@ impl UnsealedJitProgram {
         Ok(JitProgram {
             pc_section: pc_section.protect(),
             text_section: text_section.protect(),
+            direct_stack_frames: false,
         })
     }
 }
@@ -390,6 +391,9 @@ pub struct JitProgram {
     pc_section: Mapping<Read>,
     /// The executable machine code.
     text_section: Mapping<ReadExecute>,
+    /// The machine code accesses its stack frames without bounds checks and must only be run
+    /// with a conforming stack region, see [`DirectAccess`](crate::vm::DirectAccess).
+    pub(crate) direct_stack_frames: bool,
 }
 
 impl JitProgram {

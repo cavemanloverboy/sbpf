@@ -4888,6 +4888,8 @@ mod direct_access {
         ReadOnly,
         Empty,
         Missing,
+        /// One byte short of what it should be
+        Short,
     }
 
     pub fn stack_byte(offset: usize) -> u8 {
@@ -4998,6 +5000,143 @@ mod direct_access {
         }
     );
 
+    pub fn assemble_source(config: &Config, source: &str) -> Executable<TestContextObject> {
+        let mut loader = BuiltinProgram::new_loader(config.clone());
+        SyscallChangeRegion::register(&mut loader, "change_region").unwrap();
+        assemble::<TestContextObject>(source, Arc::new(loader))
+            .unwrap_or_else(|err| panic!("{}\n{}", err, source))
+    }
+
+    /// Sets up a VM with the given stack and heap regions and lets `drive` use it.
+    ///
+    /// Returns what `drive` returned and the stack and heap contents after that.
+    pub fn with_vm<R>(
+        executable: &Executable<TestContextObject>,
+        context_object: &mut TestContextObject,
+        stack_region: Region,
+        heap_region: Region,
+        input_region: MemoryRegion,
+        access_violation_handler: Option<AccessViolationHandler>,
+        drive: impl FnOnce(&mut EbpfVm<TestContextObject>, &mut [CallFrame]) -> R,
+    ) -> (R, (Vec<u8>, Vec<u8>)) {
+        let config = executable.get_config();
+        let sbpf_version = executable.get_sbpf_version();
+        let mut stack = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(config.stack_size());
+        let mut heap =
+            AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(if heap_region == Region::Empty {
+                0
+            } else {
+                HEAP_LEN
+            });
+        for (offset, byte) in stack.as_slice_mut().iter_mut().enumerate() {
+            *byte = stack_byte(offset);
+        }
+        for (offset, byte) in heap.as_slice_mut().iter_mut().enumerate() {
+            *byte = heap_byte(offset);
+        }
+        let stack_len = stack.len();
+        let mut regions = vec![executable.get_ro_region()];
+        for (region, memory, vm_addr) in [
+            (stack_region, &mut stack, ebpf::MM_STACK_START),
+            (heap_region, &mut heap, ebpf::MM_HEAP_START),
+        ] {
+            let len = memory.len();
+            match region {
+                Region::Writable | Region::Empty => {
+                    regions.push(MemoryRegion::new(&raw mut *memory.as_slice_mut(), vm_addr))
+                }
+                Region::ReadOnly => {
+                    regions.push(MemoryRegion::new(&raw const *memory.as_slice(), vm_addr))
+                }
+                Region::Short => regions.push(MemoryRegion::new(
+                    &raw mut memory.as_slice_mut()[..len - 1],
+                    vm_addr,
+                )),
+                Region::Missing => {}
+            }
+        }
+        regions.push(input_region);
+        context_object.memory_mapping = unsafe {
+            match access_violation_handler {
+                Some(access_violation_handler) => MemoryMapping::new_with_access_violation_handler(
+                    regions,
+                    config,
+                    sbpf_version,
+                    access_violation_handler,
+                ),
+                None => MemoryMapping::new(regions, config, sbpf_version),
+            }
+        }
+        .unwrap();
+        let mut vm = EbpfVm::new(
+            executable.get_loader().clone(),
+            sbpf_version,
+            context_object,
+            stack_len,
+        );
+        vm.registers[1] = ebpf::MM_INPUT_START;
+        let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
+        let result = drive(&mut vm, &mut call_frames);
+        (
+            result,
+            (stack.as_slice().to_vec(), heap.as_slice().to_vec()),
+        )
+    }
+
+    /// Executes the program once in a VM with the given stack and heap regions.
+    pub fn execute(
+        executable: &Executable<TestContextObject>,
+        context_object: &mut TestContextObject,
+        stack_region: Region,
+        heap_region: Region,
+        input_region: MemoryRegion,
+        access_violation_handler: Option<AccessViolationHandler>,
+        mode: &mut ExecutionMode,
+    ) -> (ExecutionOutcome, (Vec<u8>, Vec<u8>)) {
+        with_vm(
+            executable,
+            context_object,
+            stack_region,
+            heap_region,
+            input_region,
+            access_violation_handler,
+            |vm, call_frames| {
+                let (instruction_count, result) = vm.execute_program(executable, mode, call_frames);
+                ExecutionOutcome {
+                    instruction_count,
+                    result,
+                    final_pc: vm.registers[11],
+                    register_trace: vm.register_trace.clone(),
+                    due_insn_count: vm.due_insn_count,
+                }
+            },
+        )
+    }
+
+    /// [`execute`] without input and the stack and heap contents
+    pub fn execute_simple(
+        config: &Config,
+        source: &str,
+        budget: u64,
+        stack_region: Region,
+        heap_region: Region,
+        mut mode: ExecutionMode,
+    ) -> (ExecutionOutcome, ExecutionMode) {
+        let executable = assemble_source(config, source);
+        executable.verify::<RequisiteVerifier>().unwrap();
+        executable.jit_compile().unwrap();
+        let (outcome, _memory) = execute(
+            &executable,
+            &mut TestContextObject::new(budget),
+            stack_region,
+            heap_region,
+            MemoryRegion::new_empty(ebpf::MM_INPUT_START),
+            None,
+            &mut mode,
+        );
+        (outcome, mode)
+    }
+
     /// Runs `source` in the interpreter and the JIT with the given stack and heap regions.
     ///
     /// Everything [`test_interpreter_and_jit!`] compares must be equal, and the stack and the
@@ -5013,11 +5152,8 @@ mod direct_access {
         access_violation_handler: fn() -> Option<AccessViolationHandler>,
         compare_memory: bool,
     ) -> ProgramResult {
-        let mut loader = BuiltinProgram::new_loader(config.clone());
-        SyscallChangeRegion::register(&mut loader, "change_region").unwrap();
         #[allow(unused_mut)]
-        let mut executable = assemble::<TestContextObject>(source, Arc::new(loader))
-            .unwrap_or_else(|err| panic!("{}\n{}", err, source));
+        let mut executable = assemble_source(config, source);
         let snapshots = RefCell::new(Vec::new());
         let result = test_interpreter_and_jit!(
             override_budget => false,
@@ -5025,72 +5161,20 @@ mod direct_access {
             &raw mut input[..],
             TestContextObject::new(budget),
             run => |executable, context_object, input_region, mode| {
-                let config = executable.get_config();
-                let sbpf_version = executable.get_sbpf_version();
-                let mut stack =
-                    AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(config.stack_size());
-                let mut heap = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(
-                    if heap_region == Region::Empty { 0 } else { HEAP_LEN },
-                );
-                for (offset, byte) in stack.as_slice_mut().iter_mut().enumerate() {
-                    *byte = stack_byte(offset);
-                }
-                for (offset, byte) in heap.as_slice_mut().iter_mut().enumerate() {
-                    *byte = heap_byte(offset);
-                }
-                let stack_len = stack.len();
-                let mut regions = vec![executable.get_ro_region()];
-                for (region, memory, vm_addr) in [
-                    (stack_region, &mut stack, ebpf::MM_STACK_START),
-                    (heap_region, &mut heap, ebpf::MM_HEAP_START),
-                ] {
-                    match region {
-                        Region::Writable | Region::Empty => regions
-                            .push(MemoryRegion::new(&raw mut *memory.as_slice_mut(), vm_addr)),
-                        Region::ReadOnly => regions
-                            .push(MemoryRegion::new(&raw const *memory.as_slice(), vm_addr)),
-                        Region::Missing => {}
-                    }
-                }
-                regions.push(input_region);
-                context_object.memory_mapping = unsafe {
-                    match access_violation_handler() {
-                        Some(access_violation_handler) => {
-                            MemoryMapping::new_with_access_violation_handler(
-                                regions,
-                                config,
-                                sbpf_version,
-                                access_violation_handler,
-                            )
-                        }
-                        None => MemoryMapping::new(regions, config, sbpf_version),
-                    }
-                }
-                .unwrap();
-                let mut vm = EbpfVm::new(
-                    executable.get_loader().clone(),
-                    sbpf_version,
+                let (outcome, memory) = execute(
+                    executable,
                     context_object,
-                    stack_len,
+                    stack_region,
+                    heap_region,
+                    input_region,
+                    access_violation_handler(),
+                    mode,
                 );
-                vm.registers[1] = ebpf::MM_INPUT_START;
-                let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
-                let (instruction_count, result) =
-                    vm.execute_program(executable, mode, &mut call_frames);
                 assert!(matches!(
                     (&*mode, snapshots.borrow().len()),
                     (ExecutionMode::Interpreted, 0) | (ExecutionMode::Jit, 1)
                 ));
-                let outcome = ExecutionOutcome {
-                    instruction_count,
-                    result,
-                    final_pc: vm.registers[11],
-                    register_trace: vm.register_trace.clone(),
-                    due_insn_count: vm.due_insn_count,
-                };
-                snapshots
-                    .borrow_mut()
-                    .push((stack.as_slice().to_vec(), heap.as_slice().to_vec()));
+                snapshots.borrow_mut().push(memory);
                 outcome
             }
         );
@@ -5461,8 +5545,15 @@ fn test_direct_access_exceeded_max_instructions() {
 #[test]
 fn test_direct_access_region_changed_by_syscall() {
     use direct_access::*;
+    use solana_sbpf::vm::ExecutionMode;
     for config in configs() {
         let sbpf_version = *config.enabled_sbpf_versions.end();
+        let fixed_frames = !sbpf_version.manual_stack_frame_bump();
+        let frame_pointer_offset = if fixed_frames {
+            config.stack_frame_size
+        } else {
+            config.stack_size()
+        };
         for (which, vm_start, old_byte) in [
             (0, ebpf::MM_STACK_START, stack_byte(8)),
             (1, ebpf::MM_HEAP_START, heap_byte(8)),
@@ -5472,6 +5563,53 @@ fn test_direct_access_region_changed_by_syscall() {
             } else {
                 HEAP_LEN as u64
             };
+            // Runs a program in which a syscall takes (a part of) the region away. Compiled code
+            // which accesses its stack frames without bounds checks can not go on without the
+            // entire stack, so it stops right at the syscall, unlike the interpreter.
+            let run_without_region =
+                |source: &str, budget: u64, instructions_until_syscall: u64| {
+                    if which != 0 || !fixed_frames {
+                        return run_simple(
+                            &config,
+                            source,
+                            budget,
+                            Region::Writable,
+                            Region::Writable,
+                        );
+                    }
+                    let (interpreter, _) = execute_simple(
+                        &config,
+                        source,
+                        budget,
+                        Region::Writable,
+                        Region::Writable,
+                        ExecutionMode::Interpreted,
+                    );
+                    assert_eq!(interpreter.instruction_count, budget);
+                    for mode in [ExecutionMode::Jit, ExecutionMode::PreferJit] {
+                        let (jit, mode) = execute_simple(
+                            &config,
+                            source,
+                            budget,
+                            Region::Writable,
+                            Region::Writable,
+                            mode,
+                        );
+                        assert!(matches!(mode, ExecutionMode::Jit));
+                        assert!(
+                            matches!(
+                                jit.result,
+                                ProgramResult::Err(EbpfError::InvalidMemoryRegion(_))
+                            ),
+                            "{:?}\n{}",
+                            jit.result,
+                            source
+                        );
+                        assert_eq!(jit.instruction_count, instructions_until_syscall);
+                        assert_eq!(jit.final_pc, instructions_until_syscall - 1);
+                    }
+                    interpreter.result
+                };
             let setup = format!(
                 "{}
                 ldxb r7, [r6+8]
@@ -5492,12 +5630,24 @@ fn test_direct_access_region_changed_by_syscall() {
                     ldxb r1, [r6+9]
                     lsh64 r1, 16
                     or64 r0, r1
+                    ldxb r1, [r10-1]
+                    lsh64 r1, 24
+                    or64 r0, r1
+                    stb [r10-2], 0x33
+                    ldxb r1, [r10-2]
+                    lsh64 r1, 32
+                    or64 r0, r1
                     exit"
                 );
-                let result = run_simple(&config, &source, 17, Region::Writable, Region::Writable);
+                let result = run_simple(&config, &source, 24, Region::Writable, Region::Writable);
+                let frame_byte = if which == 0 {
+                    new_byte
+                } else {
+                    stack_byte(frame_pointer_offset - 1) as u64
+                };
                 assert_ok(
                     result,
-                    0x220000 | (new_byte << 8) | old_byte as u64,
+                    0x3300220000 | (frame_byte << 24) | (new_byte << 8) | old_byte as u64,
                     &source,
                 );
             }
@@ -5518,13 +5668,7 @@ fn test_direct_access_region_changed_by_syscall() {
                     exit",
                     load_constant(8, vm_start + offset),
                 );
-                let result = run_simple(
-                    &config,
-                    &source,
-                    if ok { 17 } else { 15 },
-                    Region::Writable,
-                    Region::Writable,
-                );
+                let result = run_without_region(&source, if ok { 17 } else { 15 }, 14);
                 if ok {
                     assert_ok(result, vm_start, &source);
                 } else {
@@ -5547,7 +5691,7 @@ fn test_direct_access_region_changed_by_syscall() {
                     add64 r0, r7
                     exit"
                 );
-                let result = run_simple(&config, &source, 12, Region::Writable, Region::Writable);
+                let result = run_without_region(&source, 12, 9);
                 assert_ok(result, 0x11 + old_byte as u64, &source);
                 let source = format!(
                     "{setup}
@@ -5557,7 +5701,7 @@ fn test_direct_access_region_changed_by_syscall() {
                     stb [r6+9], 0x22
                     exit"
                 );
-                let result = run_simple(&config, &source, 11, Region::Writable, Region::Writable);
+                let result = run_without_region(&source, 11, 9);
                 assert_access_violation(result, AccessType::Store, vm_start + 9, 1, &source);
             }
             // The mapping replaced by another one which does not have the region
@@ -5572,8 +5716,493 @@ fn test_direct_access_region_changed_by_syscall() {
                 config.aligned_memory_mapping as u64,
                 (sbpf_version == SBPFVersion::V4) as u64,
             );
-            let result = run_simple(&config, &source, 12, Region::Writable, Region::Writable);
+            let result = run_without_region(&source, 12, 11);
             assert_access_violation(result, AccessType::Load, vm_start + 9, 1, &source);
+        }
+    }
+}
+
+// Stack frame accesses of the JIT without bounds checks
+
+#[test]
+fn test_direct_stack_frame_bounds() {
+    use direct_access::*;
+    for config in configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        if sbpf_version.manual_stack_frame_bump() {
+            continue;
+        }
+        let frame_size = config.stack_frame_size as i64;
+        let stack_range = ebpf::MM_STACK_START..ebpf::MM_STACK_START + config.stack_size() as u64;
+        // ... including the deepest one
+        for depth in [0, 1, 4, MAX_CALL_DEPTH - 1] {
+            // Calls down to `depth` and runs `body` there
+            let nested = |body: &str| {
+                let mut source = String::new();
+                for index in 0..depth {
+                    source += &format!(
+                        "call function_{}\nexit\nfunction_{}:\n",
+                        index + 1,
+                        index + 1
+                    );
+                }
+                source + body + "exit"
+            };
+            let frame_pointer = ebpf::MM_STACK_START + (frame_size * (depth as i64 + 1)) as u64;
+            let depth = depth as u64;
+            for (len, suffix) in SIZES {
+                let len_i = len as i64;
+                for offset in [
+                    // Lowest and highest access inside of the frame
+                    -frame_size,
+                    -len_i,
+                    // In between, with and without a 8 bit displacement
+                    -0x80,
+                    -0x81 - len_i,
+                    -0x800,
+                    // Straddling the end and the start of the frame, and outside of it
+                    -len_i + 1,
+                    -frame_size - 1,
+                    -frame_size - len_i,
+                    0,
+                    frame_size - len_i,
+                ] {
+                    let vm_addr = frame_pointer.wrapping_add(offset as u64);
+                    let ok = stack_range.contains(&vm_addr) && vm_addr + len <= stack_range.end;
+                    let context = format!("{config:?} {depth} {len} {offset}");
+                    let pattern = load_constant(2, PATTERN);
+                    let absolute = load_constant(1, vm_addr);
+                    if !ok {
+                        for (access, access_type) in [
+                            (
+                                format!("ldx{suffix} r0, [r10{offset:+}]\n"),
+                                AccessType::Load,
+                            ),
+                            (
+                                format!("stx{suffix} [r10{offset:+}], r2\n"),
+                                AccessType::Store,
+                            ),
+                            (
+                                format!("st{suffix} [r10{offset:+}], 0x7f\n"),
+                                AccessType::Store,
+                            ),
+                            (
+                                format!("st{suffix} [r10{offset:+}], 0x12345678\n"),
+                                AccessType::Store,
+                            ),
+                        ] {
+                            let source = nested(&format!("{pattern}{access}"));
+                            let result = run_simple(
+                                &config,
+                                &source,
+                                depth + 5,
+                                Region::Writable,
+                                Region::Writable,
+                            );
+                            assert_access_violation(result, access_type, vm_addr, len, &context);
+                        }
+                        continue;
+                    }
+                    // Store relative to the frame pointer, load through another pointer
+                    let source = nested(&format!(
+                        "{pattern}stx{suffix} [r10{offset:+}], r2\n{absolute}ldx{suffix} r0, [r1+0]\n"
+                    ));
+                    let result = run_simple(
+                        &config,
+                        &source,
+                        2 * depth + 11,
+                        Region::Writable,
+                        Region::Writable,
+                    );
+                    assert_ok(result, PATTERN & mask(len), &context);
+                    for immediate in IMMEDIATES {
+                        let source = nested(&format!(
+                            "{pattern}st{suffix} [r10{offset:+}], {immediate}\n{absolute}ldx{suffix} r0, [r1+0]\n"
+                        ));
+                        let result = run_simple(
+                            &config,
+                            &source,
+                            2 * depth + 11,
+                            Region::Writable,
+                            Region::Writable,
+                        );
+                        assert_ok(result, immediate as i64 as u64 & mask(len), &context);
+                    }
+                    // Store through another pointer, load relative to the frame pointer
+                    let source = nested(&format!(
+                        "{pattern}{absolute}stx{suffix} [r1+0], r2\nldx{suffix} r0, [r10{offset:+}]\n"
+                    ));
+                    let result = run_simple(
+                        &config,
+                        &source,
+                        2 * depth + 11,
+                        Region::Writable,
+                        Region::Writable,
+                    );
+                    assert_ok(result, PATTERN & mask(len), &context);
+                    // What is there to begin with
+                    let source = nested(&format!("ldx{suffix} r0, [r10{offset:+}]\n"));
+                    let result = run_simple(
+                        &config,
+                        &source,
+                        2 * depth + 2,
+                        Region::Writable,
+                        Region::Writable,
+                    );
+                    let stack_offset = (vm_addr - ebpf::MM_STACK_START) as usize;
+                    let expected = (0..len as usize).fold(0, |value, index| {
+                        value | (stack_byte(stack_offset + index) as u64) << (8 * index)
+                    });
+                    assert_ok(result, expected, &context);
+                }
+            }
+            // Frames of callers and callees do not get mixed up
+            let source = nested(
+                "stdw [r10-8], 0x11
+                call function_callee
+                ldxdw r1, [r10-8]
+                add64 r0, r1
+                exit
+                function_callee:
+                ldxdw r0, [r10-8]
+                stdw [r10-8], 0x2200
+                ldxdw r1, [r10-8]
+                add64 r0, r1
+                ",
+            );
+            if depth as usize + 1 < MAX_CALL_DEPTH {
+                let callee_frame =
+                    (frame_pointer - ebpf::MM_STACK_START) as usize + frame_size as usize;
+                let expected = (0..8).fold(0x2211, |value, index| {
+                    value + ((stack_byte(callee_frame - 8 + index) as u64) << (8 * index))
+                });
+                let result = run_simple(
+                    &config,
+                    &source,
+                    2 * depth + 10,
+                    Region::Writable,
+                    Region::Writable,
+                );
+                assert_ok(result, expected, &source);
+            } else {
+                let result = run_simple(
+                    &config,
+                    &source,
+                    depth + 2,
+                    Region::Writable,
+                    Region::Writable,
+                );
+                assert!(
+                    matches!(result, ProgramResult::Err(EbpfError::CallDepthExceeded)),
+                    "{:?}",
+                    result
+                );
+            }
+        }
+        // The budget runs out in the middle of a linear run of stack frame accesses
+        let source = "
+            stdw [r10-8], 0x11
+            stdw [r10-16], 0x12345678
+            ldxdw r0, [r10-16]
+            stxdw [r10-0x800], r0
+            ldxdw r1, [r10-0x800]
+            add64 r0, r1
+            ja +0
+            exit";
+        for budget in 0..8 {
+            let result = run(
+                &config,
+                source,
+                budget,
+                Region::Writable,
+                Region::Writable,
+                &mut [],
+                || None,
+                false,
+            );
+            assert!(
+                matches!(
+                    result,
+                    ProgramResult::Err(EbpfError::ExceededMaxInstructions)
+                ),
+                "{:?}",
+                result
+            );
+        }
+        assert_ok(
+            run_simple(&config, source, 8, Region::Writable, Region::Writable),
+            0x2468acf0,
+            source,
+        );
+    }
+}
+
+#[test]
+fn test_direct_stack_frames_need_conforming_stack() {
+    use direct_access::*;
+    use solana_sbpf::vm::ExecutionMode;
+    let source = "
+        stb [r10-1], 0x11
+        ldxb r0, [r10-1]
+        exit";
+    for config in configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        for stack_region in [Region::ReadOnly, Region::Missing, Region::Short] {
+            if sbpf_version.manual_stack_frame_bump() {
+                // Nothing is accessed without bounds checks
+                let result = run(
+                    &config,
+                    source,
+                    1,
+                    stack_region,
+                    Region::Writable,
+                    &mut [],
+                    || None,
+                    true,
+                );
+                assert!(matches!(result, ProgramResult::Err(_)));
+                continue;
+            }
+            let run_mode =
+                |mode| execute_simple(&config, source, 3, stack_region, Region::Writable, mode);
+            let (interpreter, _) = run_mode(ExecutionMode::Interpreted);
+            // The compiled code is not entered
+            let (jit, mode) = run_mode(ExecutionMode::Jit);
+            assert!(matches!(mode, ExecutionMode::Jit));
+            assert!(
+                matches!(
+                    jit.result,
+                    ProgramResult::Err(EbpfError::InvalidMemoryRegion(_))
+                ),
+                "{:?}",
+                jit.result
+            );
+            assert_eq!(jit.instruction_count, 0);
+            // ... and the interpreter stands in if allowed to
+            let (prefer_jit, mode) = run_mode(ExecutionMode::PreferJit);
+            assert!(matches!(mode, ExecutionMode::Interpreted));
+            assert_eq!(
+                format!("{:?}", prefer_jit.result),
+                format!("{:?}", interpreter.result)
+            );
+            assert_eq!(prefer_jit.instruction_count, interpreter.instruction_count);
+            assert_eq!(prefer_jit.final_pc, interpreter.final_pc);
+            if stack_region == Region::Short {
+                assert_ok(interpreter.result, 0x11, source);
+            } else {
+                assert!(matches!(interpreter.result, ProgramResult::Err(_)));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_direct_stack_frames_need_valid_frame_pointer() {
+    use direct_access::*;
+    use solana_sbpf::vm::ExecutionMode;
+    let source = "
+        call function_callee
+        exit
+        function_callee:
+        stb [r10-1], 0x11
+        ldxb r0, [r10-1]
+        ldxb r1, [r10+0]
+        exit";
+    for config in configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        if sbpf_version.manual_stack_frame_bump() {
+            continue;
+        }
+        let executable = assemble_source(&config, source);
+        executable.verify::<RequisiteVerifier>().unwrap();
+        executable.jit_compile().unwrap();
+        let frame_size = config.stack_frame_size as u64;
+        let max_call_depth = config.max_call_depth as u64;
+        // (frame pointer, call depth) the VM is entered with and whether compiled code may run
+        for (frame, frame_pointer_offset, call_depth, conforming) in [
+            (1, 0, 0, true),
+            // A frame pointer in the middle of a frame, at the start of the stack or outside of it
+            (1, 8, 0, false),
+            (1, frame_size - 1, 0, false),
+            (0, 0, 0, false),
+            (0, 0, max_call_depth - 1, false),
+            (max_call_depth + 1, 0, max_call_depth - 1, false),
+            (u64::MAX / frame_size, 0, 0, false),
+            // Frames which a call could take beyond the end of the stack
+            (2, 0, 0, false),
+            (max_call_depth, 0, max_call_depth - 2, false),
+            // ... and which it can not
+            (2, 0, 1, true),
+            (1, 0, 3, true),
+            (max_call_depth - 1, 0, max_call_depth - 2, true),
+            (max_call_depth, 0, max_call_depth - 1, true),
+            (1, 0, max_call_depth - 1, true),
+            // Too deep already for any call
+            (1, 0, max_call_depth, true),
+            (max_call_depth, 0, max_call_depth + 1, true),
+            (max_call_depth + 1, 0, max_call_depth + 1, false),
+            (1, 0, u32::MAX as u64 - 1, true),
+            // ... unless the 32 bit compare of the compiled code does not see it
+            (1, 0, u32::MAX as u64, false),
+            (1, 0, u64::MAX, false),
+        ] {
+            let frame_pointer = ebpf::MM_STACK_START
+                .wrapping_add(frame.wrapping_mul(frame_size))
+                .wrapping_add(frame_pointer_offset);
+            let run_mode = |mut mode: ExecutionMode| {
+                let (outcome, _memory) = with_vm(
+                    &executable,
+                    &mut TestContextObject::new(4),
+                    Region::Writable,
+                    Region::Writable,
+                    MemoryRegion::new_empty(ebpf::MM_INPUT_START),
+                    None,
+                    |vm, call_frames| {
+                        vm.registers[ebpf::FRAME_PTR_REG] = frame_pointer;
+                        vm.call_depth = call_depth;
+                        let (instruction_count, result) =
+                            vm.execute_program(&executable, &mut mode, call_frames);
+                        (instruction_count, result, vm.registers[11])
+                    },
+                );
+                (outcome, mode)
+            };
+            let context = format!("{config:?} {frame} {frame_pointer_offset} {call_depth}");
+            let (jit, _) = run_mode(ExecutionMode::Jit);
+            if !conforming {
+                assert!(
+                    matches!(jit.1, ProgramResult::Err(EbpfError::InvalidMemoryRegion(_))),
+                    "{:?} {}",
+                    jit.1,
+                    context
+                );
+                assert_eq!(jit.0, 0);
+                if call_depth < max_call_depth {
+                    let (_, mode) = run_mode(ExecutionMode::PreferJit);
+                    assert!(matches!(mode, ExecutionMode::Interpreted));
+                }
+                continue;
+            }
+            let (prefer_jit, mode) = run_mode(ExecutionMode::PreferJit);
+            if call_depth >= max_call_depth {
+                // (The interpreter does not have a call frame for that.)
+                for outcome in [&jit, &prefer_jit] {
+                    assert!(
+                        matches!(outcome.1, ProgramResult::Err(EbpfError::CallDepthExceeded)),
+                        "{:?} {}",
+                        outcome.1,
+                        context
+                    );
+                    assert_eq!(outcome.0, 1);
+                }
+                continue;
+            }
+            // The same as in the interpreter, up to the faulting access or failing call
+            let (interpreter, _) = run_mode(ExecutionMode::Interpreted);
+            assert!(matches!(mode, ExecutionMode::Jit));
+            for outcome in [&jit, &prefer_jit] {
+                assert_eq!(
+                    format!("{:?}", outcome.1),
+                    format!("{:?}", interpreter.1),
+                    "{}",
+                    context
+                );
+                assert_eq!(
+                    (outcome.0, outcome.2),
+                    (interpreter.0, interpreter.2),
+                    "{}",
+                    context
+                );
+            }
+            if call_depth + 1 == max_call_depth {
+                assert!(matches!(
+                    jit.1,
+                    ProgramResult::Err(EbpfError::CallDepthExceeded)
+                ));
+            } else if frame + 1 == max_call_depth {
+                assert_access_violation(
+                    jit.1,
+                    AccessType::Load,
+                    ebpf::MM_STACK_START + config.stack_size() as u64,
+                    1,
+                    &context,
+                );
+            } else {
+                assert!(matches!(
+                    jit.1,
+                    ProgramResult::Err(EbpfError::ExceededMaxInstructions)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_direct_stack_frames_unverified_frame_pointer_write() {
+    use direct_access::*;
+    use solana_sbpf::vm::ExecutionMode;
+    // The verifier rejects programs which write the frame pointer. The compiler does not rely
+    // on that for accessing the stack frames without bounds checks.
+    for config in configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        if sbpf_version.manual_stack_frame_bump() {
+            continue;
+        }
+        for (write, vm_addr) in [
+            ("mov64 r10, r1", ebpf::MM_INPUT_START - 8),
+            (
+                "add64 r10, r1",
+                ebpf::MM_INPUT_START + ebpf::MM_STACK_START + config.stack_frame_size as u64 - 8,
+            ),
+            ("ldxdw r10, [r10-8]", 0x0101010101010101 - 8),
+            ("lddw r10, 0x500000000", 0x500000000 - 8),
+        ] {
+            let source = format!(
+                "stdw [r10-8], 0x01010101
+                stw [r10-4], 0x01010101
+                {write}
+                stdw [r10-8], 0x11
+                exit"
+            );
+            let mut executable = assemble_source(&config, &source);
+            // `add64 r10, imm` is assembled into a no-op, so encode this one by hand
+            if write == "add64 r10, r1" {
+                let (_, text) = executable.get_text_bytes();
+                let mut text = text.to_vec();
+                text[2 * ebpf::INSN_SIZE..3 * ebpf::INSN_SIZE].copy_from_slice(&[
+                    ebpf::ADD64_REG,
+                    0x1a,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+                executable = Executable::<TestContextObject>::from_text_bytes(
+                    &text,
+                    executable.get_loader().clone(),
+                    sbpf_version,
+                    FunctionRegistry::default(),
+                )
+                .unwrap();
+            }
+            assert!(executable.verify::<RequisiteVerifier>().is_err());
+            executable.jit_compile().unwrap();
+            let budget = 4;
+            for mut mode in [ExecutionMode::Interpreted, ExecutionMode::Jit] {
+                let (outcome, _memory) = execute(
+                    &executable,
+                    &mut TestContextObject::new(budget),
+                    Region::Writable,
+                    Region::Writable,
+                    MemoryRegion::new_empty(ebpf::MM_INPUT_START),
+                    None,
+                    &mut mode,
+                );
+                assert_access_violation(outcome.result, AccessType::Store, vm_addr, 8, &source);
+                assert_eq!(outcome.instruction_count, budget);
+            }
         }
     }
 }
