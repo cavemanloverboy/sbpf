@@ -1321,11 +1321,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
     /// Calls an external function from the syscall registry
     pub fn emit_external_call(&mut self, function: BuiltinFunction<C>) {
-        self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, function as usize as i64));
-        self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
+        // The function is passed in REGISTER_MAP[0], which is going to be overwritten by the return value anyway
+        self.emit_ins(X86Instruction::load_immediate(REGISTER_MAP[0], function as usize as i64));
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
         self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_EXTERNAL_FUNCTION_CALL, 5)));
-        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 8, None)); // RSP += 8;
     }
 
     /// Upper bound of the machine code which the pending [`SlowPathStub`]s are going to need
@@ -1813,15 +1812,29 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.set_anchor(ANCHOR_EXTERNAL_FUNCTION_CALL);
         self.emit_validate_instruction_count(None);
         self.emit_instruction_meter_to_vm(Value::Register(REGISTER_SCRATCH));
-        self.emit_rust_call(Value::RegisterIndirect(RSP, 0x50, false), &[
-            Argument { index: 5, value: Value::Register(ARGUMENT_REGISTERS[5]) },
-            Argument { index: 4, value: Value::Register(ARGUMENT_REGISTERS[4]) },
-            Argument { index: 3, value: Value::Register(ARGUMENT_REGISTERS[3]) },
-            Argument { index: 2, value: Value::Register(ARGUMENT_REGISTERS[2]) },
-            Argument { index: 1, value: Value::Register(ARGUMENT_REGISTERS[1]) },
-            Argument { index: 0, value: Value::Register(REGISTER_PTR_TO_VM) },
-        ], &[]);
+        // The arguments are already in place: REGISTER_PTR_TO_VM is ARGUMENT_REGISTERS[0] and
+        // REGISTER_MAP[1..=5] are ARGUMENT_REGISTERS[1..=5]. They and the pc in REGISTER_SCRATCH
+        // are what has to survive the call: REGISTER_MAP[0] receives the return value and
+        // REGISTER_INSTRUCTION_METER is reloaded from the VM. It is only pushed to keep the stack
+        // 16 byte aligned (8 slots and the return address on top of the 8 mod 16 of JIT code).
+        const EXTERNAL_CALL_SAVED_REGISTERS: [X86Register; 8] = [REGISTER_INSTRUCTION_METER, REGISTER_SCRATCH, RDI, RSI, RDX, RCX, R8, R9];
+        debug_assert!(REGISTER_PTR_TO_VM == ARGUMENT_REGISTERS[0] && REGISTER_MAP[1..=5] == ARGUMENT_REGISTERS[1..=5]);
+        debug_assert!(CALLER_SAVED_REGISTERS.iter().all(|reg| *reg == REGISTER_MAP[0] || EXTERNAL_CALL_SAVED_REGISTERS.contains(reg)));
+        for reg in EXTERNAL_CALL_SAVED_REGISTERS.iter() {
+            self.emit_ins(X86Instruction::push(*reg, None));
+        }
+        self.emit_ins(X86Instruction::call_reg(REGISTER_MAP[0], None));
+        for reg in EXTERNAL_CALL_SAVED_REGISTERS.iter().skip(1).rev() {
+            self.emit_ins(X86Instruction::pop(*reg));
+        }
+        // The built-in function might have changed the memory mapping. This needs REGISTER_PTR_TO_VM
+        // (restored above) and clobbers REGISTER_INSTRUCTION_METER (reloaded below). It is placed
+        // in front of the last pop because ANCHOR_REFRESH_DIRECT_ACCESS expects the stack alignment
+        // of the memory access anchors: 8 mod 16, which is what the slot of
+        // REGISTER_INSTRUCTION_METER on top of the return address amounts to here.
+        debug_assert!(EXTERNAL_CALL_SAVED_REGISTERS[0] == REGISTER_INSTRUCTION_METER);
         self.emit_refresh_direct_access_if_stale();
+        self.emit_ins(X86Instruction::pop(REGISTER_INSTRUCTION_METER));
         self.emit_instruction_meter_from_vm(Value::Register(REGISTER_SCRATCH));
         // Test if result indicates that an error occured
         self.emit_check_result_is_ok();
