@@ -387,6 +387,10 @@ impl UnsealedJitProgram {
 /// A ready-to-execute JIT program.
 ///
 /// See [`UnsealedJitProgram::seal`].
+#[cfg_attr(
+    not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+    allow(dead_code)
+)]
 pub struct JitProgram {
     /// Offset to each BPF instruction's machine code within `text_section`.
     pc_section: Mapping<Read>,

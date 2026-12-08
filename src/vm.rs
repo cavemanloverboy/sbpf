@@ -366,6 +366,10 @@ pub struct DirectAccess {
 }
 
 impl DirectAccess {
+    #[cfg_attr(
+        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     fn limits(region_len: u64) -> [u64; 4] {
         [1u64, 2, 4, 8].map(|access_len| region_len.saturating_add(1).saturating_sub(access_len))
     }
@@ -513,6 +517,10 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     ///
     /// Everything is recomputed from scratch, no matter what happened to the mapping: regions
     /// replaced, redirected, resized, made read-only or the whole mapping re-initialized.
+    #[cfg_attr(
+        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     pub(crate) fn refresh_direct_access(&mut self) {
         // SAFETY: Same as in `Self::memory()`.
         let mapping = unsafe { self.memory_mapping.as_ref() };
@@ -535,6 +543,10 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     /// Does the mapping have the stack region which the running compiled code relies on?
     ///
     /// See [`DirectAccess`]. On failure the index of the region in question is returned.
+    #[cfg_attr(
+        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     fn check_conforming_stack(&self) -> Result<(), usize> {
         if self.direct_access.stack_len >= self.direct_access.required_stack_len {
             Ok(())

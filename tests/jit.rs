@@ -244,7 +244,9 @@ fn test_code_length_worst_case() {
                         for registers in [0x88, 0xAA, 0x8A, 0xA8, 0x00, 0x49] {
                             for immediate in [0x11223344, 0x91223344] {
                                 // Jumps to pc 8, small, blinded and frame slot memory offsets
-                                for offset in [None, Some(0x1234), Some(0xF234), Some(0xFFF0), Some(8)] {
+                                for offset in
+                                    [None, Some(0x1234), Some(0xF234), Some(0xFFF0), Some(8)]
+                                {
                                     if offset.is_some() && matches!(opcode & 7, 5 | 6) {
                                         // Jump targets must be inside of the program
                                         continue;
@@ -278,7 +280,7 @@ fn test_code_length_worst_case() {
                 let mut offsets: Vec<usize> = Vec::new();
                 for offset in compiled.pc_section().iter() {
                     let offset = (*offset & i32::MAX as u32) as usize;
-                    if offsets.last().map_or(true, |last| offset >= *last) {
+                    if offsets.last().is_none_or(|last| offset >= *last) {
                         offsets.push(offset);
                     }
                 }
@@ -292,7 +294,9 @@ fn test_code_length_worst_case() {
                 // the same in a program of blinded offsets.
                 let total = compiled.machine_code_length() - empty_program_machine_code_length;
                 let rest = total - inline_lengths.iter().sum::<usize>();
-                let out_of_line = rest.saturating_sub(max_inline).div_ceil(inline_lengths.len() + 1);
+                let out_of_line = rest
+                    .saturating_sub(max_inline)
+                    .div_ceil(inline_lengths.len() + 1);
                 let worst_case = max_inline + out_of_line;
                 if matches!(opcode, 0x85 | 0x8D | 0x95 | 0x9D) && worst_case > call_max.0 {
                     call_max = (worst_case, opcode, sbpf_version);

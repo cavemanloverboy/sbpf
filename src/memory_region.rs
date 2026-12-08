@@ -1220,6 +1220,10 @@ impl MemoryMapping {
     /// is not initialized), which sends every access to the checked path.
     ///
     /// `index_hint` remembers where the region was found the last time.
+    #[cfg_attr(
+        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn direct_access_region(&self, vm_start: u64, index_hint: &mut usize) -> (u64, u64) {
         const NONE: (u64, u64) = (0, 0);
@@ -1799,7 +1803,10 @@ mod test {
                 });
             match expected_region {
                 Some((expected_host_start, expected_len)) if expected_len > 0 => {
-                    assert_eq!((host_start, direct_len), (expected_host_start, expected_len));
+                    assert_eq!(
+                        (host_start, direct_len),
+                        (expected_host_start, expected_len)
+                    );
                 }
                 _ => assert_eq!(direct_len, 0),
             }

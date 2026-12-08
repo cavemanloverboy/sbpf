@@ -6351,30 +6351,35 @@ fn sweep_budgets_with_heap(
         let copy = Rc::new(RefCell::new(input.clone()));
         let mut context_object = TestContextObject::new(budget);
         let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
-        let (region, handler): (_, Option<solana_sbpf::memory_region::AccessViolationHandler>) =
-            if let Some(handler_cost) = handler_cost {
-                let mut region = MemoryRegion::new(&raw const input[..], ebpf::MM_INPUT_START);
-                region.access_violation_handler_payload = Some(0);
-                let copy = copy.clone();
-                (
-                    region,
-                    Some(Box::new(move |context_object, region, _, _, _, _| {
-                        context_object.consume(handler_cost);
-                        // SAFETY: `copy` is kept alive for as long as the mapping is.
-                        unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
-                    })),
-                )
-            } else {
-                (
-                    MemoryRegion::new(&raw mut input[..], ebpf::MM_INPUT_START),
-                    None,
-                )
-            };
-        let mut stack = solana_sbpf::aligned_memory::AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(
-            config.stack_size(),
-        );
+        let (region, handler): (
+            _,
+            Option<solana_sbpf::memory_region::AccessViolationHandler>,
+        ) = if let Some(handler_cost) = handler_cost {
+            let mut region = MemoryRegion::new(&raw const input[..], ebpf::MM_INPUT_START);
+            region.access_violation_handler_payload = Some(0);
+            let copy = copy.clone();
+            (
+                region,
+                Some(Box::new(move |context_object, region, _, _, _, _| {
+                    context_object.consume(handler_cost);
+                    // SAFETY: `copy` is kept alive for as long as the mapping is.
+                    unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
+                })),
+            )
+        } else {
+            (
+                MemoryRegion::new(&raw mut input[..], ebpf::MM_INPUT_START),
+                None,
+            )
+        };
+        let mut stack =
+            solana_sbpf::aligned_memory::AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(
+                config.stack_size(),
+            );
         let mut heap =
-            solana_sbpf::aligned_memory::AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(heap_len);
+            solana_sbpf::aligned_memory::AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(
+                heap_len,
+            );
         context_object.memory_mapping = solana_sbpf::test_utils::create_memory_mapping(
             &executable,
             &mut stack,
