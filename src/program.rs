@@ -379,6 +379,7 @@ impl UnsealedJitProgram {
             pc_section: pc_section.protect(),
             text_section: text_section.protect(),
             direct_stack_frames: false,
+            entry_trampoline_offset: usize::MAX,
         })
     }
 }
@@ -394,6 +395,8 @@ pub struct JitProgram {
     /// The machine code accesses its stack frames without bounds checks and must only be run
     /// with a conforming stack region, see [`DirectAccess`](crate::vm::DirectAccess).
     pub(crate) direct_stack_frames: bool,
+    /// Offset in `text_section` of the entry trampoline, see `JitProgram::invoke()`.
+    pub(crate) entry_trampoline_offset: usize,
 }
 
 impl JitProgram {

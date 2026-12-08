@@ -88,6 +88,10 @@ impl JitProgram {
             let entrypoint = &self.text_section()
                 [self.pc_section()[registers[11] as usize] as usize & (i32::MAX as u32 as usize)]
                 as *const u8;
+            // The entry trampoline calls the entrypoint (passed in [rsp-8] from its point of view)
+            // so that the exit instruction of the outermost frame can return like the one of any
+            // other frame, see JitCompiler::compile().
+            let trampoline = &self.text_section()[self.entry_trampoline_offset] as *const u8;
             let host_stack_pointer = &raw mut vm.host_stack_pointer;
             let vm = vm.encrypted_host_address();
             macro_rules! stmt_expr_attribute_asm {
@@ -104,6 +108,8 @@ impl JitProgram {
                 "push rbp",
                 "mov [{host_stack_pointer}], rsp",
                 "add QWORD PTR [{host_stack_pointer}], -8",
+                // Must come before any register is overwritten, {entrypoint} can be in any of them.
+                "mov [rsp-16], {entrypoint}",
                 // RBP is zeroed out in order not to compromise the runtime environment (RDI) encryption.
                 cfg(not(feature = "jit-enable-host-stack-frames")),
                 "xor rbp, rbp",
@@ -124,9 +130,10 @@ impl JitProgram {
                 "pop rbp",
                 "pop rbx",
                 host_stack_pointer = in(reg) host_stack_pointer,
+                entrypoint = in(reg) entrypoint,
                 inlateout("rdi") vm.0 => _,
                 inlateout("r10") instruction_meter => _,
-                inlateout("rax") entrypoint => _,
+                inlateout("rax") trampoline => _,
                 inlateout("r11") &registers => _,
                 lateout("rsi") _, lateout("rdx") _, lateout("rcx") _, lateout("r8") _,
                 lateout("r9") _, lateout("r12") _, lateout("r13") _, lateout("r14") _, lateout("r15") _,
@@ -152,7 +159,6 @@ const ANCHOR_DIV_OVERFLOW: usize = 9;
 const ANCHOR_CALL_REG_UNSUPPORTED_INSTRUCTION: usize = 10;
 const ANCHOR_CALL_UNSUPPORTED_INSTRUCTION: usize = 11;
 const ANCHOR_EXTERNAL_FUNCTION_CALL: usize = 12;
-const ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE: usize = 13;
 const ANCHOR_INTERNAL_FUNCTION_CALL_REG: usize = 14;
 const ANCHOR_TRANSLATE_MEMORY_ADDRESS: usize = 23;
 const ANCHOR_REFRESH_DIRECT_ACCESS: usize = 35;
@@ -859,18 +865,12 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                 ebpf::EXIT      => {
                     self.emit_validate_and_profile_instruction_count(0);
 
+                    // ANCHOR_EXIT needs the pc in case this is the exit instruction of the entry point
                     self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
 
-                    let call_depth_access = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth));
-                    // If env.call_depth == 0, we've reached the exit instruction of the entry point
-                    self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S32, REGISTER_PTR_TO_VM, 0, Some(call_depth_access)));
-                    // we're done
-                    self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_EXIT, 6)));
-
-                    // else decrement and update env.call_depth
-                    self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, REGISTER_PTR_TO_VM, 1, Some(call_depth_access))); // env.call_depth -= 1;
-
-                    // and return
+                    // Decrement env.call_depth and return to the caller.
+                    // If env.call_depth was 0, the caller is the entry trampoline, which continues in ANCHOR_EXIT.
+                    self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x83, 5, REGISTER_PTR_TO_VM, 1, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth))))); // env.call_depth -= 1;
                     self.emit_ins(X86Instruction::return_near());
                 },
 
@@ -903,8 +903,22 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         }
 
         self.resolve_jumps();
+
+        // Entry trampoline, see JitProgram::invoke().
+        // Inputs: Host address of the entrypoint in [RSP-8]
+        // The additional 8 bytes keep the stack alignment as if the entrypoint was called by the host directly.
+        if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION >= self.result.text_section().len() {
+            return Err(EbpfError::ExhaustedTextSegment(self.pc));
+        }
+        let entry_trampoline_offset = self.offset_in_text_section;
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 8, None)); // RSP -= 8;
+        self.emit_ins(X86Instruction::call_reg(RSP, Some(X86IndirectAccess::OffsetIndexShift(0, RSP, 0)))); // call [RSP]
+        // The exit instruction of the outermost frame returns here
+        self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_EXIT, 5)));
+
         let mut program = self.result.seal(self.offset_in_text_section)?;
         program.direct_stack_frames = self.direct_stack_frames;
+        program.entry_trampoline_offset = entry_trampoline_offset;
         Ok(program)
     }
 
@@ -1038,12 +1052,30 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
     /// Charges the instruction meter (without any check thereof)
     pub fn emit_profile_instruction_count(&mut self, target_pc: usize) {
-        self.emit_sanitized_alu(OperandSize::S64, 0x01, 0, REGISTER_INSTRUCTION_METER, target_pc as i64 - self.pc as i64 - 1); // instruction_meter += target_pc - (self.pc + 1);
+        self.emit_instruction_meter_adjustment(target_pc as i64 - self.pc as i64 - 1); // instruction_meter += target_pc - (self.pc + 1);
     }
 
     /// Refunds the instruction meter (without any check thereof)
     pub fn emit_undo_profile_instruction_count(&mut self, target_pc: usize) {
-        self.emit_sanitized_alu(OperandSize::S64, 0x01, 0, REGISTER_INSTRUCTION_METER, self.pc as i64 + 1 - target_pc as i64); // instruction_meter += (self.pc + 1) - target_pc;
+        self.emit_instruction_meter_adjustment(self.pc as i64 + 1 - target_pc as i64); // instruction_meter += (self.pc + 1) - target_pc;
+    }
+
+    /// Adds a constant which depends on the program to the instruction meter
+    ///
+    /// The constant is blinded exactly like [`Self::emit_sanitized_alu`] would (same conditions,
+    /// same key, same two immediates in the machine code), but both halves are added to
+    /// REGISTER_INSTRUCTION_METER directly instead of being combined in REGISTER_SCRATCH first.
+    /// REGISTER_SCRATCH is left alone.
+    fn emit_instruction_meter_adjustment(&mut self, delta: i64) {
+        let lower_key = self.immediate_value_key as i32 as i64;
+        let fits_imm32 = |value: i64| value >= i32::MIN as i64 && value <= i32::MAX as i64;
+        if self.should_sanitize_constant(delta) && fits_imm32(delta) && fits_imm32(delta.wrapping_sub(lower_key)) {
+            // instruction_meter += delta - lower_key; instruction_meter += lower_key;
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_INSTRUCTION_METER, delta.wrapping_sub(lower_key), None));
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_INSTRUCTION_METER, lower_key, None));
+        } else {
+            self.emit_sanitized_alu(OperandSize::S64, 0x01, 0, REGISTER_INSTRUCTION_METER, delta);
+        }
     }
 
     /// Checks and charges the instruction meter
@@ -1225,10 +1257,32 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
     /// Calls an internal function within the same program
     pub fn emit_internal_call(&mut self, dst: Value) {
-        // Store PC in case the bounds check fails
+        // Push the scratch registers and the caller's frame pointer. The code to restore them is emitted at the end.
+        for reg in REGISTER_MAP.iter().skip(FIRST_SCRATCH_REG).take(SCRATCH_REGS) {
+            self.emit_ins(X86Instruction::push(*reg, None));
+        }
+        self.emit_ins(X86Instruction::push(REGISTER_MAP[FRAME_PTR_REG], None));
+        // Store PC in case the instruction meter or call depth check fails
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
         self.last_instruction_meter_validation_pc = self.pc;
-        self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE, 5)));
+        self.emit_validate_instruction_count(None);
+        // Increase env.call_depth
+        let call_depth_access = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth));
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x83, 0, REGISTER_PTR_TO_VM, 1, Some(call_depth_access))); // env.call_depth += 1;
+        // If env.call_depth == self.config.max_call_depth, throw CallDepthExceeded
+        if self.config.max_call_depth <= i8::MAX as usize {
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x83, 7, REGISTER_PTR_TO_VM, self.config.max_call_depth as i64, Some(call_depth_access)));
+        } else {
+            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S32, REGISTER_PTR_TO_VM, self.config.max_call_depth as i64, Some(call_depth_access)));
+        }
+        self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, self.relative_to_anchor(ANCHOR_CALL_DEPTH_EXCEEDED, 6)));
+        // Setup the frame pointer for the new frame. What we do depends on whether we're using dynamic or fixed frames.
+        // This must stay behind the call depth check: The stack frames which are accessed without bounds checks
+        // (see vm.direct_access) rely on the frame pointer never leaving the stack region.
+        if !self.executable.get_sbpf_version().manual_stack_frame_bump() {
+            // With fixed frames we start the new frame at the next fixed offset
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_MAP[FRAME_PTR_REG], self.config.stack_frame_size as i64, None)); // REGISTER_MAP[FRAME_PTR_REG] += stack_frame_size;
+        }
 
         match dst {
             Value::Register(reg) => {
@@ -1694,7 +1748,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_EPILOGUE, 5)));
 
         // Quit gracefully
+        // Only the entry trampoline gets here, when the exit instruction of the outermost frame returns to it.
         self.set_anchor(ANCHOR_EXIT);
+        // Undo the decrement by that exit instruction, env.call_depth stays as it was.
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x83, 0, REGISTER_PTR_TO_VM, 1, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth))))); // env.call_depth += 1;
         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_INSTRUCTION_METER, 1, None)); // REGISTER_INSTRUCTION_METER += 1;
         self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::Registers) + 11 * std::mem::size_of::<u64>() as i32))); // registers[11] = pc;
         self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_MAP[0], REGISTER_PTR_TO_VM, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::ProgramResult) + std::mem::size_of::<u64>() as i32))); // result.return_value = R0;
@@ -1771,35 +1828,6 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_ins(X86Instruction::conditional_jump_immediate(0x85, self.relative_to_anchor(ANCHOR_THROW_EXCEPTION_UNCHECKED, 6)));
         // Store Ok value in result register
         self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_MAP[0], X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::ProgramResult) + std::mem::size_of::<u64>() as i32)));
-        self.emit_ins(X86Instruction::return_near());
-
-        // Routine for prologue of emit_internal_call()
-        self.set_anchor(ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE);
-        self.emit_validate_instruction_count(None);
-        let reserved_space = 8 * SCRATCH_REGS as i32;
-        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, reserved_space as i64, None)); // alloca
-        // We want to save all scratch registers into our caller's stack, which currently contains
-        // the `%rip` to which we got to return to later. We have to shift the %rip to be the last
-        // slot after our alloca for clobbers so we can return to the caller correctly.
-        // This instuction is conceptually the same as `mov {reserved_space}(%rsp), -8(%rsp); sub $8, %rsp`
-        self.emit_ins(X86Instruction::push(RSP, Some(X86IndirectAccess::OffsetIndexShift(reserved_space, RSP, 0))));
-        // Push the caller's frame pointer. The code to restore it is emitted at the end of emit_internal_call().
-        self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_MAP[FRAME_PTR_REG], RSP, X86IndirectAccess::OffsetIndexShift(8, RSP, 0)));
-        // Push the scratch registers.
-        for (reg, i) in REGISTER_MAP.iter().skip(FIRST_SCRATCH_REG).take(SCRATCH_REGS).rev().zip(2..) {
-            self.emit_ins(X86Instruction::store(OperandSize::S64, *reg, RSP, X86IndirectAccess::OffsetIndexShift(8 * i, RSP, 0))); // Push SCRATCH_REG
-        }
-        // Increase env.call_depth
-        let call_depth_access = X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::CallDepth));
-        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_PTR_TO_VM, 1, Some(call_depth_access))); // env.call_depth += 1;
-        // If env.call_depth == self.config.max_call_depth, throw CallDepthExceeded
-        self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S32, REGISTER_PTR_TO_VM, self.config.max_call_depth as i64, Some(call_depth_access)));
-        self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, self.relative_to_anchor(ANCHOR_CALL_DEPTH_EXCEEDED, 6)));
-        // Setup the frame pointer for the new frame. What we do depends on whether we're using dynamic or fixed frames.
-        if !self.executable.get_sbpf_version().manual_stack_frame_bump() {
-            // With fixed frames we start the new frame at the next fixed offset
-            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_MAP[FRAME_PTR_REG], self.config.stack_frame_size as i64, None)); // REGISTER_MAP[FRAME_PTR_REG] += stack_frame_size;
-        }
         self.emit_ins(X86Instruction::return_near());
 
         // Routine for emit_internal_call(Value::Register())

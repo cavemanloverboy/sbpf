@@ -6271,22 +6271,70 @@ struct SweepOutcome {
     due_insn_count: u64,
     call_depth: u64,
     input: Vec<u8>,
+    /// Contents of the stack and the heap, of successful runs only: A failed run may have
+    /// executed a different number of stores into them in the JIT, which nothing can observe.
+    stack_and_heap: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-/// Runs `source` in the interpreter and in the JIT with every budget in `0..=max_budget` and
+/// Reports `EbpfVm::call_depth` as a syscall observes it
+struct SyscallCallDepth;
+
+impl BuiltinFunctionDefinition<TestContextObject> for SyscallCallDepth {
+    type Error = Box<dyn std::error::Error>;
+
+    fn rust(
+        _context_object: &mut TestContextObject,
+        _arg1: u64,
+        _arg2: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Result<u64, Self::Error> {
+        unreachable!()
+    }
+
+    fn vm(
+        mut vm: solana_sbpf::vm::EncryptedHostAddressToEbpfVm<TestContextObject>,
+        _arg1: u64,
+        _arg2: u64,
+        _arg3: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) {
+        unsafe {
+            vm.with_vm(|vm| {
+                vm.program_result = ProgramResult::Ok(vm.call_depth);
+            })
+        }
+    }
+}
+
+/// Runs `source` in the interpreter and in the JIT with every budget in `budgets` and
 /// requires that both agree on the result, the consumed instructions, the final pc, the call
 /// depth and the contents of the input region.
 ///
 /// With `handler_cost` the input region is read-only and an access violation handler which
 /// consumes that many instructions redirects it to a writable copy.
 ///
-/// Returns the result at `max_budget`.
+/// Returns the result with the highest budget.
 fn sweep_budgets(
     source: &str,
     config: Config,
     input: &[u8],
     handler_cost: Option<u64>,
-    max_budget: u64,
+    budgets: std::ops::RangeInclusive<u64>,
+) -> String {
+    sweep_budgets_with_heap(source, config, input, handler_cost, 0, budgets)
+}
+
+/// [`sweep_budgets`] with a heap region of `heap_len` bytes
+fn sweep_budgets_with_heap(
+    source: &str,
+    config: Config,
+    input: &[u8],
+    handler_cost: Option<u64>,
+    heap_len: usize,
+    budgets: std::ops::RangeInclusive<u64>,
 ) -> String {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
     use std::{cell::RefCell, rc::Rc};
@@ -6294,6 +6342,7 @@ fn sweep_budgets(
     let mut loader = BuiltinProgram::new_loader(config.clone());
     test_syscall_asm!(register, loader, "bpf_syscall_string" => test_syscalls::SyscallString);
     test_syscall_asm!(register, loader, "bpf_syscall_u64" => test_syscalls::SyscallU64);
+    test_syscall_asm!(register, loader, "bpf_call_depth" => SyscallCallDepth);
     let executable = assemble::<TestContextObject>(source, Arc::new(loader)).unwrap();
     executable.verify::<RequisiteVerifier>().unwrap();
     executable.jit_compile().unwrap();
@@ -6321,18 +6370,32 @@ fn sweep_budgets(
                     None,
                 )
             };
-        create_vm!(
-            vm,
-            &executable,
-            &mut context_object,
-            stack,
-            heap,
-            vec![region],
-            handler
+        let mut stack = solana_sbpf::aligned_memory::AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(
+            config.stack_size(),
         );
+        let mut heap =
+            solana_sbpf::aligned_memory::AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(heap_len);
+        context_object.memory_mapping = solana_sbpf::test_utils::create_memory_mapping(
+            &executable,
+            &mut stack,
+            &mut heap,
+            vec![region],
+            handler,
+        )
+        .unwrap();
+        let mut vm = solana_sbpf::vm::EbpfVm::new(
+            executable.get_loader().clone(),
+            executable.get_sbpf_version(),
+            &mut context_object,
+            stack.len(),
+        );
+        vm.registers[1] = ebpf::MM_INPUT_START;
         let (instruction_count, result) =
             vm.execute_program(&executable, &mut mode, &mut call_frames);
         let outcome = SweepOutcome {
+            stack_and_heap: result
+                .is_ok()
+                .then(|| (stack.as_slice().to_vec(), heap.as_slice().to_vec())),
             instruction_count,
             result: format!("{result:?}"),
             final_pc: vm.registers[11],
@@ -6348,7 +6411,7 @@ fn sweep_budgets(
         outcome
     };
     let mut last = String::new();
-    for budget in 0..=max_budget {
+    for budget in budgets {
         let interpreter = run(budget, ExecutionMode::Interpreted);
         let jit = run(budget, ExecutionMode::Jit);
         assert_eq!(
@@ -6435,7 +6498,7 @@ fn test_budget_sweep_call_depth() {
                     config.clone(),
                     &[nested],
                     None,
-                    8 * max_call_depth as u64 + 16,
+                    0..=8 * max_call_depth as u64 + 16,
                 );
                 // The call which would make the depth reach `max_call_depth` is the one which fails
                 if nested + 1 < max_call_depth {
@@ -6479,7 +6542,7 @@ fn test_budget_sweep_branches() {
         "
     );
     for config in sweep_configs() {
-        let result = sweep_budgets(&source, config, &[], None, 80);
+        let result = sweep_budgets(&source, config, &[], None, 0..=80);
         assert!(result.starts_with("Ok("), "{}", result);
     }
 }
@@ -6532,7 +6595,7 @@ fn test_budget_sweep_memory() {
             )
             .replace("r12", "r7");
             let input = (0..0x400).map(|i| i as u8).collect::<Vec<u8>>();
-            let result = sweep_budgets(&source, config.clone(), &input, None, 36);
+            let result = sweep_budgets(&source, config.clone(), &input, None, 0..=36);
             assert_eq!(result.contains("AccessViolation"), error, "{}", result);
             assert_eq!(result.starts_with("Ok("), !error, "{}", result);
         }
@@ -6560,7 +6623,7 @@ fn test_budget_sweep_access_violation_handler() {
                 config.clone(),
                 &[0, 0, 3, 0, 0, 0, 0, 0],
                 Some(handler_cost),
-                20,
+                0..=20,
             );
             assert!(result.contains("AccessViolation"), "{}", result);
         }
@@ -6597,7 +6660,7 @@ fn test_budget_sweep_syscall() {
                 add64 r0, r7
                 exit"
             );
-            let result = sweep_budgets(&source, config.clone(), b"Hello", None, 26);
+            let result = sweep_budgets(&source, config.clone(), b"Hello", None, 0..=26);
             assert_eq!(result.contains("AccessViolation"), error, "{}", result);
             assert_eq!(result.starts_with("Ok("), !error, "{}", result);
         }
@@ -6631,8 +6694,215 @@ fn test_budget_sweep_callx_errors() {
                 callx r8
                 exit"
             );
-            let result = sweep_budgets(&source, config.clone(), &[], None, 14);
+            let result = sweep_budgets(&source, config.clone(), &[], None, 0..=14);
             assert!(result.contains(error), "{}", result);
+        }
+    }
+}
+
+#[test]
+fn test_budget_sweep_large_max_call_depth() {
+    // A max_call_depth which does not fit into a sign extended 8 bit immediate
+    for &sbpf_version in SBPFVersion::ALL {
+        let max_call_depth = 200;
+        let config = single_version_config(
+            sbpf_version,
+            &Config {
+                max_call_depth,
+                ..Config::default()
+            },
+        );
+        for (nested, error) in [(max_call_depth - 2, false), (max_call_depth - 1, true)] {
+            let result = sweep_budgets(
+                "
+                add64 r10, 0
+                ldxb r1, [r1]
+                call function_foo
+                add64 r0, 1
+                exit
+                function_foo:
+                add64 r10, 0
+                mov64 r6, r1
+                jeq r1, 0, +2
+                add64 r1, -1
+                call function_foo
+                add64 r0, r6
+                exit",
+                config.clone(),
+                &[nested as u8],
+                None,
+                5 * max_call_depth as u64 - 20..=7 * max_call_depth as u64 + 10,
+            );
+            if error {
+                assert_eq!(
+                    result,
+                    format!("{:?}", ProgramResult::Err(EbpfError::CallDepthExceeded))
+                );
+            } else {
+                let sum = (0..=nested as u64).sum::<u64>() + 1;
+                assert_eq!(result, format!("{:?}", ProgramResult::Ok(sum)));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_budget_sweep_call_depth_seen_by_syscall() {
+    // The call depth a syscall observes at the entrypoint, in nested calls and after returning
+    for config in sweep_configs() {
+        let result = sweep_budgets(
+            "
+            add64 r10, 0
+            syscall bpf_call_depth
+            mov64 r6, r0
+            call function_a
+            add64 r0, r6
+            mov64 r6, r0
+            syscall bpf_call_depth
+            add64 r0, 5
+            lsh64 r0, 16
+            add64 r0, r6
+            exit
+            function_a:
+            add64 r10, 0
+            syscall bpf_call_depth
+            mov64 r7, r0
+            call function_b
+            lsh64 r0, 4
+            add64 r0, r7
+            mov64 r7, r0
+            syscall bpf_call_depth
+            lsh64 r0, 12
+            add64 r0, r7
+            exit
+            function_b:
+            add64 r10, 0
+            syscall bpf_call_depth
+            exit",
+            config,
+            &[],
+            None,
+            0..=30,
+        );
+        assert_eq!(result, format!("{:?}", ProgramResult::Ok(0x51021)));
+    }
+}
+
+/// Programs which mix everything the JIT has a separate path for: frame slots relative to the
+/// frame pointer (accessed without checks), stack and heap accesses through other pointers
+/// (inline range check), accesses to the input region (translated by the memory mapping, with
+/// and without an access violation handler which changes the mapping), nested internal calls up
+/// to and beyond the maximum call depth, and syscalls.
+#[test]
+fn test_budget_sweep_mixed_memory_calls_syscalls() {
+    const HEAP_LEN: usize = 64;
+    for config in sweep_configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        for aligned_memory_mapping in [true, false] {
+            if !aligned_memory_mapping && sbpf_version >= SBPFVersion::V4 {
+                continue;
+            }
+            let config = Config {
+                aligned_memory_mapping,
+                ..config.clone()
+            };
+            // The frame pointer must not be written where the frames are bumped automatically,
+            // or else the JIT does not access the frame slots directly.
+            let prologue = if sbpf_version.manual_stack_frame_bump() {
+                "add64 r10, -0x900"
+            } else {
+                ""
+            };
+            for (last, error) in [
+                ("mov64 r4, 0", None),
+                ("ldxdw r4, [r10+0]", None),
+                ("ldxdw r4, [r7+0x39]", Some("AccessViolation")),
+                ("stxdw [r7-8], r4", Some("AccessViolation")),
+                ("ldxdw r4, [r8+0x7000]", Some("AccessViolation")),
+                ("stxb [r6+0x1000], r4", Some("AccessViolation")),
+            ] {
+                let source = format!(
+                    "
+                    {prologue}
+                    mov64 r6, r1
+                    mov64 r7, 3
+                    lsh64 r7, 32
+                    stxdw [r10-8], r6
+                    stdw [r10-16], 0x1234
+                    stw [r10-0x800], 0x7fffeeee
+                    ldxdw r2, [r10-8]
+                    ldxb r3, [r2+0]
+                    stxb [r7+0], r3
+                    mov64 r8, r10
+                    add64 r8, -24
+                    stxw [r8+0], r3
+                    stw [r7+4], 0x7fffeeee
+                    sth [r7+0x3e], 0x55
+                    ldxb r1, [r6+1]
+                    call function_foo
+                    ldxdw r4, [r10-16]
+                    add64 r0, r4
+                    ldxw r4, [r8+0]
+                    add64 r0, r4
+                    ldxb r4, [r7+1]
+                    add64 r0, r4
+                    stxdw [r6+8], r0
+                    mov64 r9, r0
+                    syscall bpf_syscall_u64
+                    ldxdw r4, [r10-8]
+                    sub64 r4, r6
+                    add64 r9, r4
+                    ldxw r4, [r10-0x800]
+                    add64 r9, r4
+                    ldxdw r4, [r6+8]
+                    add64 r9, r4
+                    {last}
+                    mov64 r0, r9
+                    exit
+                    function_foo:
+                    {prologue}
+                    stxdw [r10-8], r1
+                    ldxb r2, [r6+2]
+                    stxb [r7+1], r2
+                    ldxh r3, [r7+0]
+                    stxh [r10-10], r3
+                    jeq r1, 0, +5
+                    add64 r1, -1
+                    call function_foo
+                    ldxdw r1, [r10-8]
+                    add64 r0, r1
+                    exit
+                    mov64 r1, r6
+                    mov64 r2, 5
+                    syscall bpf_syscall_string
+                    ldxh r0, [r10-10]
+                    exit"
+                );
+                for nested in [0u8, 3, 4, 6] {
+                    for handler_cost in [None, Some(3)] {
+                        let mut input = b"Hello, this is the input region.".to_vec();
+                        input[1] = nested;
+                        let result = sweep_budgets_with_heap(
+                            &source,
+                            config.clone(),
+                            &input,
+                            handler_cost,
+                            HEAP_LEN,
+                            0..=115,
+                        );
+                        // The call which would make the depth reach `max_call_depth` fails
+                        let expected = if nested as usize + 1 >= config.max_call_depth {
+                            Some("CallDepthExceeded")
+                        } else {
+                            error
+                        };
+                        match expected {
+                            Some(expected) => assert!(result.contains(expected), "{}", result),
+                            None => assert!(result.starts_with("Ok("), "{}", result),
+                        }
+                    }
+                }
+            }
         }
     }
 }

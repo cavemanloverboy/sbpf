@@ -595,6 +595,19 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     #[cold]
     #[inline(never)]
     pub(crate) extern "C" fn refresh_direct_access_from_jit(vm: EncryptedHostAddressToEbpfVm<C>) {
+        // The compiled code must call this with the stack aligned as the ABI demands. A local
+        // with that alignment is placed relative to the stack pointer, so it tells.
+        #[cfg(debug_assertions)]
+        {
+            #[repr(align(16))]
+            struct StackAlignmentProbe(#[allow(dead_code)] u8);
+            let probe = std::hint::black_box(StackAlignmentProbe(0));
+            assert_eq!(
+                std::hint::black_box(&raw const probe).addr() % 16,
+                0,
+                "misaligned host stack in a call from JIT compiled code"
+            );
+        }
         let addr = (vm.0 as usize as isize).wrapping_sub(get_runtime_environment_key() as isize);
         // SAFETY: Same as in `EncryptedHostAddressToEbpfVm::with_vm()`. The compiled code only
         // calls this in between its own instructions, when nothing else references the VM.

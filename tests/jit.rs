@@ -175,3 +175,142 @@ fn test_code_length_estimate() {
         }
     }
 }
+
+/// Measures the machine code of every instruction individually (via the pc section), in
+/// programs which are long enough for all instruction meter deltas, jump and call targets and
+/// memory offsets to be blinded, which the average based estimate above does not reach.
+#[test]
+fn test_code_length_worst_case() {
+    const INSTRUCTION_COUNT: usize = 1024;
+    const FAR_FUNCTION: usize = 0x300;
+    let create_executable = |config: Config, program: &[u8]| {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        let mut loader = BuiltinProgram::new_loader(config);
+        test_syscalls::SyscallGatherBytes::register(&mut loader, "gather_bytes").unwrap();
+        let mut function_registry = FunctionRegistry::default();
+        function_registry
+            .register_function(8, *b"function_foo", 8)
+            .unwrap();
+        function_registry
+            .register_function(FAR_FUNCTION as u32, *b"function_far", FAR_FUNCTION)
+            .unwrap();
+        Executable::<TestContextObject>::from_text_bytes(
+            program,
+            Arc::new(loader),
+            sbpf_version,
+            function_registry,
+        )
+        .unwrap()
+    };
+    let mut overall_max = (0usize, 0u8, SBPFVersion::V0);
+    let mut call_max = overall_max;
+    for max_call_depth in [64, 1000] {
+        for &sbpf_version in SBPFVersion::ALL {
+            let config = Config {
+                noop_instruction_rate: 0,
+                instruction_meter_checkpoint_distance: 1 << 30,
+                max_call_depth,
+                enabled_sbpf_versions: sbpf_version..=sbpf_version,
+                ..Config::default()
+            };
+            assert!(config.sanitize_user_provided_values);
+            let empty_program_machine_code_length = {
+                let executable = create_executable(config.clone(), &[]);
+                executable.jit_compile().unwrap();
+                let compiled = executable.get_compiled_program().unwrap();
+                compiled.machine_code_length()
+            };
+            // (opcode, registers, offset, immediate), `None` varies with the pc
+            let mut variants: Vec<(u8, u8, Option<u16>, Option<u32>)> = Vec::new();
+            for opcode in 0x00..=0xFFu8 {
+                match opcode {
+                    0x85 => {
+                        // Internal calls to a near and a far function, external call
+                        for registers in [0x00, 0x10] {
+                            variants.push((opcode, registers, Some(0), Some(8)));
+                            variants.push((opcode, registers, Some(0), Some(FAR_FUNCTION as u32)));
+                            variants.push((opcode, registers, Some(0), None));
+                            variants.push((opcode, registers, Some(0), Some(0x91020CDD)));
+                        }
+                    }
+                    0x8D => {
+                        variants.push((opcode, 0x88, Some(0), Some(0)));
+                        variants.push((opcode, 0x88, Some(0), Some(8)));
+                    }
+                    0xD4 | 0xDC => variants.push((opcode, 0x88, None, Some(16))),
+                    // Only the calls depend on the maximum call depth
+                    _ if max_call_depth != 64 => {}
+                    _ => {
+                        for registers in [0x88, 0xAA, 0x8A, 0xA8, 0x00, 0x49] {
+                            for immediate in [0x11223344, 0x91223344] {
+                                // Jumps to pc 8, small, blinded and frame slot memory offsets
+                                for offset in [None, Some(0x1234), Some(0xF234), Some(0xFFF0), Some(8)] {
+                                    if offset.is_some() && matches!(opcode & 7, 5 | 6) {
+                                        // Jump targets must be inside of the program
+                                        continue;
+                                    }
+                                    variants.push((opcode, registers, offset, Some(immediate)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (opcode, registers, offset, immediate) in variants {
+                let mut prog = vec![0; ebpf::INSN_SIZE * INSTRUCTION_COUNT];
+                for pc in 0..INSTRUCTION_COUNT {
+                    prog[pc * ebpf::INSN_SIZE] = opcode;
+                    prog[pc * ebpf::INSN_SIZE + 1] = registers;
+                    let offset = offset.unwrap_or_else(|| 7_u16.wrapping_sub(pc as u16));
+                    LittleEndian::write_u16(&mut prog[pc * ebpf::INSN_SIZE + 2..], offset);
+                    // Relative call to FAR_FUNCTION
+                    let immediate = immediate
+                        .unwrap_or_else(|| (FAR_FUNCTION as u32).wrapping_sub(pc as u32 + 1));
+                    LittleEndian::write_u32(&mut prog[pc * ebpf::INSN_SIZE + 4..], immediate);
+                }
+                let executable = create_executable(config.clone(), &prog);
+                if let Err(err) = executable.jit_compile() {
+                    assert!(matches!(err, EbpfError::UnsupportedInstruction));
+                    continue;
+                }
+                let compiled = executable.get_compiled_program().unwrap();
+                // The second halves of lddw instructions point to a subroutine in front of the program
+                let mut offsets: Vec<usize> = Vec::new();
+                for offset in compiled.pc_section().iter() {
+                    let offset = (*offset & i32::MAX as u32) as usize;
+                    if offsets.last().map_or(true, |last| offset >= *last) {
+                        offsets.push(offset);
+                    }
+                }
+                let inline_lengths = offsets
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .collect::<Vec<_>>();
+                let max_inline = *inline_lengths.iter().max().unwrap();
+                // Everything else: The last instruction, the bumper behind it, the entry
+                // trampoline and the out of line parts of the memory accesses, which are all
+                // the same in a program of blinded offsets.
+                let total = compiled.machine_code_length() - empty_program_machine_code_length;
+                let rest = total - inline_lengths.iter().sum::<usize>();
+                let out_of_line = rest.saturating_sub(max_inline).div_ceil(inline_lengths.len() + 1);
+                let worst_case = max_inline + out_of_line;
+                if matches!(opcode, 0x85 | 0x8D | 0x95 | 0x9D) && worst_case > call_max.0 {
+                    call_max = (worst_case, opcode, sbpf_version);
+                }
+                if worst_case > overall_max.0 {
+                    overall_max = (worst_case, opcode, sbpf_version);
+                    println!(
+                        "max_call_depth={max_call_depth} {sbpf_version:?} opcode={opcode:02X} registers={registers:02X} offset={offset:X?} immediate={immediate:X?}: inline {max_inline} + out of line {out_of_line} = {worst_case}"
+                    );
+                }
+                assert!(
+                    worst_case <= MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION,
+                    "{:?} opcode={:02X} registers={:02X} offset={:X?} immediate={:X?}: inline {} + out of line {}",
+                    sbpf_version, opcode, registers, offset, immediate, max_inline, out_of_line
+                );
+            }
+        }
+    }
+    println!("worst case machine code length per instruction: {overall_max:?}");
+    println!("worst case machine code length per call or exit instruction: {call_max:?}");
+}
