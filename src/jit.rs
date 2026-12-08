@@ -42,7 +42,10 @@ use crate::{
 /// The maximum machine code length in bytes of a program with no guest instructions
 pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 4096;
 /// The maximum machine code length in bytes of a single guest instruction
-pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 110;
+pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 140;
+/// The maximum machine code length in bytes of the out of line part of a memory access
+/// (which is included in [`MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION`])
+const MAX_SLOW_PATH_STUB_MACHINE_CODE_LENGTH: usize = 56;
 /// The maximum machine code length in bytes of an instruction meter checkpoint
 pub const MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT: usize = 24;
 /// The maximum machine code length of the randomized padding
@@ -153,7 +156,8 @@ const ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE: usize = 13;
 const ANCHOR_INTERNAL_FUNCTION_CALL_REG: usize = 14;
 const ANCHOR_FIRST_ATTEMPT_SUCCESS: usize = 15;
 const ANCHOR_TRANSLATE_MEMORY_ADDRESS: usize = 23;
-const ANCHOR_COUNT: usize = 35; // Update me when adding or removing anchors
+const ANCHOR_REFRESH_DIRECT_ACCESS: usize = 35;
+const ANCHOR_COUNT: usize = 36; // Update me when adding or removing anchors
 
 /// Mapping of guest to host registers
 pub const REGISTER_MAP: [X86Register; 11] = [
@@ -220,6 +224,38 @@ pub struct Argument {
 struct Jump {
     location: *const u8,
     target_pc: usize,
+}
+
+/// Value written by a store instruction
+#[derive(Copy, Clone)]
+enum StoreValue {
+    /// Value of a register
+    Register(X86Register),
+    /// User provided constant
+    Constant(i64),
+}
+
+/// Out of line continuation of a memory access which was not inside the stack or heap region
+///
+/// These are emitted behind the last instruction of the program, see
+/// [`JitCompiler::emit_address_translation`].
+struct SlowPathStub {
+    /// Offset in the text section of the end of the conditional jump which enters the stub
+    jump_end: usize,
+    /// Offset in the text section of the code following the memory access
+    continuation: usize,
+    /// Guest pc of the memory access
+    pc: usize,
+    /// Destination register of a load
+    dst: Option<X86Register>,
+    /// Register holding the base of the guest address
+    base: X86Register,
+    /// Constant offset of the guest address
+    offset: i64,
+    /// Access length in bytes
+    len: u64,
+    /// Value of a store
+    value: Option<StoreValue>,
 }
 
 /* Explanation of the Instruction Meter
@@ -289,6 +325,7 @@ pub struct JitCompiler<'a, C: ContextObject> {
     immediate_value_key: i64,
     diversification_rng: SmallRng,
     stopwatch_is_active: bool,
+    slow_path_stubs: Vec<SlowPathStub>,
 }
 
 #[rustfmt::skip]
@@ -343,6 +380,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             immediate_value_key,
             diversification_rng,
             stopwatch_is_active: false,
+            slow_path_stubs: vec![],
         })
     }
 
@@ -359,7 +397,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_subroutines();
 
         while self.pc * ebpf::INSN_SIZE < self.program.len() {
-            if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
+            if self.offset_in_text_section + self.pending_slow_path_stubs_length() + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
                 return Err(EbpfError::ExhaustedTextSegment(self.pc));
             }
             let mut insn = ebpf::get_insn_unchecked(self.program, self.pc);
@@ -804,13 +842,26 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         }
 
         // Bumper in case there was no final exit
-        if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
+        if self.offset_in_text_section + self.pending_slow_path_stubs_length() + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
             return Err(EbpfError::ExhaustedTextSegment(self.pc));
         }
         self.emit_validate_and_profile_instruction_count(self.pc + 1);
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
         self.emit_set_exception_kind(EbpfError::ExecutionOverrun);
         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_THROW_EXCEPTION, 5)));
+
+        // Out of line parts of the memory accesses
+        for stub in mem::take(&mut self.slow_path_stubs) {
+            if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
+                return Err(EbpfError::ExhaustedTextSegment(stub.pc));
+            }
+            // Resolve the jump into the stub
+            let jump_offset = (self.offset_in_text_section - stub.jump_end) as i32;
+            unsafe { ptr::write_unaligned(self.result.text_section_mut().as_mut_ptr().add(stub.jump_end - mem::size_of::<i32>()).cast::<i32>(), jump_offset); }
+            self.emit_checked_address_translation(stub.pc, stub.dst, stub.base, stub.offset, stub.len, stub.value);
+            let jump_offset = stub.continuation as isize - (self.offset_in_text_section + 5) as isize;
+            self.emit_ins(X86Instruction::jump_immediate(jump_offset as i32));
+        }
 
         self.resolve_jumps();
         self.result.seal(self.offset_in_text_section)
@@ -1180,48 +1231,182 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 8, None)); // RSP += 8;
     }
 
+    /// Upper bound of the machine code which the pending [`SlowPathStub`]s are going to need
+    fn pending_slow_path_stubs_length(&self) -> usize {
+        let mut length = self.slow_path_stubs.len() * MAX_SLOW_PATH_STUB_MACHINE_CODE_LENGTH;
+        if self.config.noop_instruction_rate != 0 {
+            length += length / self.config.noop_instruction_rate as usize;
+        }
+        length
+    }
+
     /// Helper for load and store instructions
+    ///
+    /// Emits an inline range check of the guest address against the stack region and the heap
+    /// region as described by [`crate::vm::DirectAccess`]. Accesses which are entirely inside
+    /// one of the two are performed in place. Everything else continues out of line in a
+    /// [`SlowPathStub`], which is the code this function emitted before the inline check
+    /// existed (see [`Self::emit_checked_address_translation`]) and thus behaves the same in
+    /// every aspect: errors, access violation handler and all the other regions.
+    ///
+    /// The inline path does not validate the instruction meter (the checked path does). That
+    /// can not be observed in the result, the instruction count or the reported pc: a program
+    /// which runs out of budget inside a linear run of instructions still stops with
+    /// `ExceededMaxInstructions` at the next branch, call, exit, syscall, exception, checked
+    /// memory access or instruction meter checkpoint, all of which validate the meter before
+    /// they do anything else. Until then it can only have read and written bytes inside its own
+    /// stack and heap regions, just like it already kept on changing its registers.
     pub fn emit_address_translation(&mut self, dst: Option<X86Register>, vm_addr: Value, len: u64, value: Option<Value>) {
         debug_assert_ne!(dst.is_some(), value.is_some());
+        let Value::RegisterPlusConstant64(base, offset, user_provided) = vm_addr else {
+            unreachable!();
+        };
+        debug_assert!(user_provided);
+        let value = match value {
+            Some(Value::Register(reg)) => Some(StoreValue::Register(reg)),
+            Some(Value::Constant64(constant, user_provided)) => {
+                debug_assert!(user_provided);
+                Some(StoreValue::Constant(constant))
+            },
+            None => None,
+            _ => unreachable!(),
+        };
+        let size = match len {
+            1 => OperandSize::S8,
+            2 => OperandSize::S16,
+            4 => OperandSize::S32,
+            8 => OperandSize::S64,
+            _ => unreachable!(),
+        };
+        if matches!(value, Some(StoreValue::Constant(constant)) if constant != constant as i32 as i64) {
+            // Can not be encoded as a sign extended 32 bit immediate
+            self.emit_checked_address_translation(self.pc, dst, base, offset, len, value);
+            return;
+        }
+        let limit_offset = len.trailing_zeros() as i32 * mem::size_of::<u64>() as i32;
+
+        // REGISTER_SCRATCH = vm_addr;
+        self.emit_vm_address(base, offset);
+        // REGISTER_SCRATCH -= direct_access.stack_vm_start;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectStackVmStart)))));
+        // if REGISTER_SCRATCH < direct_access.stack_limits[len] goto hit;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectStackLimits) + limit_offset))));
+        let hit_jump_end = self.offset_in_text_section + 2;
+        self.emit_ins(X86Instruction::conditional_jump_short(0x82, 0));
+        // REGISTER_SCRATCH -= direct_access.heap_vm_offset;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectHeapVmOffset)))));
+        // if REGISTER_SCRATCH >= direct_access.heap_limits[len] goto slow_path_stub;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectHeapLimits) + limit_offset))));
+        let jump_end = self.offset_in_text_section + 6;
+        self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, 0));
+        // REGISTER_SCRATCH += direct_access.heap_host_offset;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectHeapHostOffset)))));
+        // hit:
+        let hit_jump_distance = self.offset_in_text_section - hit_jump_end;
+        assert!(hit_jump_distance <= i8::MAX as usize);
+        self.result.text_section_mut()[hit_jump_end - 1] = hit_jump_distance as u8;
+        // REGISTER_SCRATCH += direct_access.stack_host_start;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectStackHostStart)))));
+        self.emit_direct_access(dst, value, size, REGISTER_SCRATCH, X86IndirectAccess::Offset(0));
+
+        self.slow_path_stubs.push(SlowPathStub {
+            jump_end,
+            continuation: self.offset_in_text_section,
+            pc: self.pc,
+            dst,
+            base,
+            offset,
+            len,
+            value,
+        });
+    }
+
+    /// Loads the guest address `base + offset` of a memory access into REGISTER_SCRATCH
+    fn emit_vm_address(&mut self, base: X86Register, offset: i64) {
+        if self.should_sanitize_constant(offset) {
+            self.emit_sanitized_load_immediate(REGISTER_SCRATCH, offset);
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, base, REGISTER_SCRATCH, None));
+        } else if offset == 0 {
+            self.emit_ins(X86Instruction::mov(OperandSize::S64, base, REGISTER_SCRATCH));
+        } else if offset >= i32::MIN as i64 && offset <= i32::MAX as i64 {
+            let indirect = if base as u8 & 0b111 == 4 {
+                // Needs a SIB byte (without an index)
+                X86IndirectAccess::OffsetIndexShift(offset as i32, RSP, 0)
+            } else {
+                X86IndirectAccess::Offset(offset as i32)
+            };
+            self.emit_ins(X86Instruction::lea(OperandSize::S64, base, REGISTER_SCRATCH, Some(indirect)));
+        } else {
+            self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, offset));
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, base, REGISTER_SCRATCH, None));
+        }
+    }
+
+    /// Emits the load or store itself, without any checks, at the host address `[base + indirect]`
+    ///
+    /// The encodings of the byte sized stores rely on `base` or the index in `indirect` being one
+    /// of R8 to R15 (which forces a REX prefix).
+    fn emit_direct_access(&mut self, dst: Option<X86Register>, value: Option<StoreValue>, size: OperandSize, base: X86Register, indirect: X86IndirectAccess) {
+        debug_assert!(base as u8 >= 8 || matches!(indirect, X86IndirectAccess::OffsetIndexShift(_, index, _) if index as u8 >= 8));
+        match (dst, value) {
+            (Some(dst), None) => {
+                // Zero extends
+                self.emit_ins(X86Instruction::load(size, base, dst, indirect));
+            },
+            (None, Some(StoreValue::Register(src))) => {
+                self.emit_ins(X86Instruction::store(size, src, base, indirect));
+            },
+            (None, Some(StoreValue::Constant(constant))) => {
+                debug_assert_eq!(constant, constant as i32 as i64);
+                if !matches!(size, OperandSize::S8) && self.should_sanitize_constant(constant) {
+                    // The constant is blinded with XOR (not with ADD as elsewhere), because that
+                    // commutes with the sign extension of the 32 bit immediates to 64 bit.
+                    let key = self.immediate_value_key as i32;
+                    self.emit_ins(X86Instruction::store_immediate(size, base, indirect, (constant as i32 ^ key) as i64));
+                    self.emit_ins(X86Instruction::xor_immediate_indirect(size, base, indirect, key as i64));
+                } else {
+                    self.emit_ins(X86Instruction::store_immediate(size, base, indirect, constant));
+                }
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    /// Emits a load or store which is bounds checked and translated by the [`MemoryMapping`]
+    ///
+    /// This goes through the `ANCHOR_TRANSLATE_MEMORY_ADDRESS` subroutines, which also validate
+    /// the instruction meter and invoke the access violation handler if necessary.
+    fn emit_checked_address_translation(&mut self, pc: usize, dst: Option<X86Register>, base: X86Register, offset: i64, len: u64, value: Option<StoreValue>) {
         let value_stack_slot = X86IndirectAccess::OffsetIndexShift(-24, RSP, 0);
 
         match value {
-            Some(Value::Register(reg)) => {
+            Some(StoreValue::Register(reg)) => {
                 self.emit_ins(X86Instruction::store(OperandSize::S64, reg, RSP, value_stack_slot));
             }
-            Some(Value::Constant64(constant, user_provided)) => {
-                debug_assert!(user_provided);
+            Some(StoreValue::Constant(constant)) => {
                 // First half of emit_sanitized_load_immediate(stack_slot_of_value_to_store, constant)
                 let lower_key = self.immediate_value_key as i32 as i64;
                 self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, constant.wrapping_sub(lower_key)));
                 self.emit_ins(X86Instruction::store(OperandSize::S64, REGISTER_SCRATCH, RSP, value_stack_slot));
             }
-            _ => {}
+            None => {}
         }
 
-        match vm_addr {
-            Value::RegisterPlusConstant64(reg, constant, user_provided) => {
-                if user_provided && self.should_sanitize_constant(constant) {
-                    self.emit_sanitized_load_immediate(REGISTER_SCRATCH, constant);
-                } else {
-                    self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, constant));
-                }
-                self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, reg, REGISTER_SCRATCH, None));
-            },
-            _ => {
-                #[cfg(debug_assertions)]
-                unreachable!();
-            },
+        if self.should_sanitize_constant(offset) {
+            self.emit_sanitized_load_immediate(REGISTER_SCRATCH, offset);
+        } else {
+            self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, offset));
         }
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, base, REGISTER_SCRATCH, None));
 
         let anchor_base = match value {
-            Some(Value::Register(_reg)) => 4,
-            Some(Value::Constant64(_constant, _user_provided)) => 8,
-            _ => 0,
+            Some(StoreValue::Register(_reg)) => 4,
+            Some(StoreValue::Constant(_constant)) => 8,
+            None => 0,
         };
         let anchor = ANCHOR_TRANSLATE_MEMORY_ADDRESS + anchor_base + len.trailing_zeros() as usize;
-        // store self.pc in the first stack slot of the anchor
-        self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, X86IndirectAccess::OffsetIndexShift(-16, RSP, 0), self.pc as i64));
+        // store pc in the first stack slot of the anchor
+        self.emit_ins(X86Instruction::store_immediate(OperandSize::S64, RSP, X86IndirectAccess::OffsetIndexShift(-16, RSP, 0), pc as i64));
         self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(anchor, 5)));
         if let Some(dst) = dst {
             self.emit_ins(X86Instruction::mov(OperandSize::S64, REGISTER_SCRATCH, dst));
@@ -1500,6 +1685,17 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.emit_set_exception_kind(EbpfError::UnsupportedInstruction);
         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_THROW_EXCEPTION, 5)));
 
+        // Routine which brings vm.direct_access up to date with the memory mapping
+        // See emit_refresh_direct_access_if_stale()
+        self.set_anchor(ANCHOR_REFRESH_DIRECT_ACCESS);
+        // The return address took one slot, take another one to keep the stack alignment of the caller
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 8, None)); // RSP -= 8;
+        self.emit_rust_call(Value::Constant64(EbpfVm::<C>::refresh_direct_access_from_jit as *const u8 as i64, false), &[
+            Argument { index: 0, value: Value::Register(REGISTER_PTR_TO_VM) },
+        ], &[]);
+        self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 8, None)); // RSP += 8;
+        self.emit_ins(X86Instruction::return_near());
+
         // Routine for external functions
         self.set_anchor(ANCHOR_EXTERNAL_FUNCTION_CALL);
         self.emit_validate_instruction_count(None);
@@ -1512,6 +1708,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             Argument { index: 1, value: Value::Register(ARGUMENT_REGISTERS[1]) },
             Argument { index: 0, value: Value::Register(REGISTER_PTR_TO_VM) },
         ], &[]);
+        self.emit_refresh_direct_access_if_stale();
         self.emit_instruction_meter_from_vm(Value::Register(REGISTER_SCRATCH));
         // Test if result indicates that an error occured
         self.emit_check_result_is_ok();
@@ -1639,6 +1836,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
                 ], &[]);
+                self.emit_refresh_direct_access_if_stale();
                 self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             } else { // AccessType::Store
                 if *anchor_base == 8 {
@@ -1677,6 +1875,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     Argument { index: 1, value: Value::RegisterIndirect(RSP, 80, false) },
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
                 ], &[]);
+                self.emit_refresh_direct_access_if_stale();
                 self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             }
 
@@ -1693,6 +1892,28 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
             self.emit_ins(X86Instruction::return_near());
         }
+    }
+
+    /// Emits the check whether the memory mapping changed since `vm.direct_access` was derived
+    /// from it, and the call to derive it again if so.
+    ///
+    /// This must follow every call into code which can change the memory mapping (built-in
+    /// functions and the access violation handler), before the next memory access. It
+    /// clobbers REGISTER_INSTRUCTION_METER, so it has to be placed where the instruction
+    /// meter is handed over to the VM, see [`Self::emit_instruction_meter_from_vm`].
+    fn emit_refresh_direct_access_if_stale(&mut self) {
+        // REGISTER_INSTRUCTION_METER = vm.memory_mapping.generation;
+        self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_INSTRUCTION_METER, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping))));
+        self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_INSTRUCTION_METER, REGISTER_INSTRUCTION_METER, X86IndirectAccess::Offset(MemoryMapping::GENERATION_OFFSET as i32)));
+        // if REGISTER_INSTRUCTION_METER == vm.direct_access.mapping_generation goto skip;
+        self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3b, REGISTER_INSTRUCTION_METER, REGISTER_PTR_TO_VM, Some(X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::DirectMappingGeneration)))));
+        let skip_jump_end = self.offset_in_text_section + 2;
+        self.emit_ins(X86Instruction::conditional_jump_short(0x84, 0));
+        self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_REFRESH_DIRECT_ACCESS, 5)));
+        // skip:
+        let skip_jump_distance = self.offset_in_text_section - skip_jump_end;
+        assert!(skip_jump_distance <= i8::MAX as usize);
+        self.result.text_section_mut()[skip_jump_end - 1] = skip_jump_distance as u8;
     }
 
     fn set_anchor(&mut self, anchor: usize) {

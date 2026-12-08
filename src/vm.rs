@@ -271,6 +271,72 @@ pub enum RuntimeEnvironmentSlot {
     MemoryMapping = offset_of!(EbpfVm<DummyContextObject>, memory_mapping) as isize,
     /// [EbpfVm::register_trace]
     RegisterTrace = offset_of!(EbpfVm<DummyContextObject>, register_trace) as isize,
+    /// [DirectAccess::stack_vm_start]
+    DirectStackVmStart = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, stack_vm_start)) as isize,
+    /// [DirectAccess::stack_limits]
+    DirectStackLimits = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, stack_limits)) as isize,
+    /// [DirectAccess::stack_host_start]
+    DirectStackHostStart = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, stack_host_start)) as isize,
+    /// [DirectAccess::heap_vm_offset]
+    DirectHeapVmOffset = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, heap_vm_offset)) as isize,
+    /// [DirectAccess::heap_limits]
+    DirectHeapLimits = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, heap_limits)) as isize,
+    /// [DirectAccess::heap_host_offset]
+    DirectHeapHostOffset = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, heap_host_offset)) as isize,
+    /// [DirectAccess::mapping_generation]
+    DirectMappingGeneration = (offset_of!(EbpfVm<DummyContextObject>, direct_access)
+        + offset_of!(DirectAccess, mapping_generation)) as isize,
+}
+
+/// What the JIT compiled code knows about the stack and the heap region of the
+/// [`MemoryMapping`], so that it can access them inline instead of calling into
+/// [`MemoryMapping::load_first_attempt`] / [`MemoryMapping::store_first_attempt`].
+///
+/// It is derived from the memory mapping by [`EbpfVm::refresh_direct_access`] right before
+/// JIT compiled code is entered. Built-in functions and the access violation handler are the
+/// only code which can change the mapping while a program is running, so the compiled code
+/// compares [`MemoryMapping::generation`] against [`Self::mapping_generation`] every time one
+/// of these two returns to it and derives this anew if they differ.
+///
+/// An access of `len` bytes at `vm_addr` is inside the stack region if and only if
+/// `vm_addr - stack_vm_start < stack_limits[len.trailing_zeros()]` (unsigned, wrapping), and
+/// then its host address is `stack_host_start + (vm_addr - stack_vm_start)`. The heap fields
+/// are relative to the stack ones, because the compiled code tests the heap right after the
+/// stack with the same scratch register.
+#[repr(C)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DirectAccess {
+    /// Guest address of the first byte of the stack region
+    pub stack_vm_start: u64,
+    /// `stack_len + 1 - access_len` for access lengths 1, 2, 4 and 8 (zero if that is negative
+    /// or the region can not be accessed directly)
+    pub stack_limits: [u64; 4],
+    /// Host address of the first byte of the stack region
+    pub stack_host_start: u64,
+    /// Guest address of the first byte of the heap region minus [`Self::stack_vm_start`]
+    pub heap_vm_offset: u64,
+    /// Same as [`Self::stack_limits`] for the heap region
+    pub heap_limits: [u64; 4],
+    /// Host address of the first byte of the heap region minus [`Self::stack_host_start`]
+    pub heap_host_offset: u64,
+    /// [`MemoryMapping::generation`] of the state of the mapping this was derived from
+    pub mapping_generation: u64,
+    /// Where the stack region was found in the mapping the last time
+    stack_index_hint: usize,
+    /// Where the heap region was found in the mapping the last time
+    heap_index_hint: usize,
+}
+
+impl DirectAccess {
+    fn limits(region_len: u64) -> [u64; 4] {
+        [1u64, 2, 4, 8].map(|access_len| region_len.saturating_add(1).saturating_sub(access_len))
+    }
 }
 
 /// A virtual machine to run eBPF programs.
@@ -359,6 +425,8 @@ pub struct EbpfVm<'a, C: ContextObject> {
     pub loader: Arc<BuiltinProgram<C>>,
     /// Collector for the instruction trace
     pub register_trace: Vec<RegisterTraceEntry>,
+    /// Stack and heap region description for the JIT
+    pub(crate) direct_access: DirectAccess,
     /// TCP port for the debugger interface
     #[cfg(feature = "debugger")]
     pub debug_port: Option<u16>,
@@ -405,7 +473,46 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             #[cfg(feature = "debugger")]
             debug_metadata: None,
             register_trace: Vec::default(),
+            direct_access: DirectAccess::default(),
         }
+    }
+
+    /// Derives [`DirectAccess`] from the current state of the memory mapping.
+    ///
+    /// Everything is recomputed from scratch, no matter what happened to the mapping: regions
+    /// replaced, redirected, resized, made read-only or the whole mapping re-initialized.
+    pub(crate) fn refresh_direct_access(&mut self) {
+        // SAFETY: Same as in `Self::memory()`.
+        let mapping = unsafe { self.memory_mapping.as_ref() };
+        let direct_access = &mut self.direct_access;
+        let (stack_host_start, stack_len) =
+            mapping.direct_access_region(ebpf::MM_STACK_START, &mut direct_access.stack_index_hint);
+        let (heap_host_start, heap_len) =
+            mapping.direct_access_region(ebpf::MM_HEAP_START, &mut direct_access.heap_index_hint);
+        direct_access.stack_vm_start = ebpf::MM_STACK_START;
+        direct_access.stack_limits = DirectAccess::limits(stack_len);
+        direct_access.stack_host_start = stack_host_start;
+        direct_access.heap_vm_offset = ebpf::MM_HEAP_START.wrapping_sub(ebpf::MM_STACK_START);
+        direct_access.heap_limits = DirectAccess::limits(heap_len);
+        direct_access.heap_host_offset = heap_host_start.wrapping_sub(stack_host_start);
+        direct_access.mapping_generation = mapping.generation();
+    }
+
+    /// [`Self::refresh_direct_access`] for JIT compiled code, which calls this when it finds
+    /// that [`MemoryMapping::generation`] is not [`DirectAccess::mapping_generation`] anymore.
+    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) extern "C" fn refresh_direct_access_from_jit(vm: EncryptedHostAddressToEbpfVm<C>) {
+        let addr = (vm.0 as usize as isize).wrapping_sub(get_runtime_environment_key() as isize);
+        // SAFETY: Same as in `EncryptedHostAddressToEbpfVm::with_vm()`. The compiled code only
+        // calls this in between its own instructions, when nothing else references the VM.
+        let vm = unsafe {
+            std::ptr::with_exposed_provenance_mut::<Self>(addr as usize)
+                .as_mut()
+                .unwrap()
+        };
+        vm.refresh_direct_access();
     }
 
     /// Execute the program
@@ -445,6 +552,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 ExecutionMode::PreferJit => {
                     if let Some(compiled_program) = executable.get_compiled_program() {
                         *mode = ExecutionMode::Jit;
+                        self.refresh_direct_access();
                         break 'execute compiled_program.invoke(
                             executable.get_config(),
                             self,
@@ -465,6 +573,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                         return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
                     };
                     *mode = ExecutionMode::Jit;
+                    self.refresh_direct_access();
                     break 'execute compiled_program.invoke(
                         executable.get_config(),
                         self,
@@ -630,10 +739,10 @@ mod tests {
         );
 
         macro_rules! check_slot {
-            ($env:expr, $entry:ident, $slot:ident) => {
+            ($env:expr, $($entry:ident).+, $slot:ident) => {
                 assert_eq!(
                     unsafe {
-                        std::ptr::addr_of!($env.$entry)
+                        std::ptr::addr_of!($env.$($entry).+)
                             .cast::<u8>()
                             .offset_from(std::ptr::addr_of!($env).cast::<u8>()) as usize
                     },
@@ -653,5 +762,16 @@ mod tests {
         check_slot!(env, program_result, ProgramResult);
         check_slot!(env, memory_mapping, MemoryMapping);
         check_slot!(env, register_trace, RegisterTrace);
+        check_slot!(env, direct_access.stack_vm_start, DirectStackVmStart);
+        check_slot!(env, direct_access.stack_limits, DirectStackLimits);
+        check_slot!(env, direct_access.stack_host_start, DirectStackHostStart);
+        check_slot!(env, direct_access.heap_vm_offset, DirectHeapVmOffset);
+        check_slot!(env, direct_access.heap_limits, DirectHeapLimits);
+        check_slot!(env, direct_access.heap_host_offset, DirectHeapHostOffset);
+        check_slot!(
+            env,
+            direct_access.mapping_generation,
+            DirectMappingGeneration
+        );
     }
 }

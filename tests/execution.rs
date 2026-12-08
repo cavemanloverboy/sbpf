@@ -4864,3 +4864,769 @@ fn test_access_violation_handler_consumes_instruction_meter() {
         },
     );
 }
+
+// Direct stack and heap accesses of the JIT
+
+mod direct_access {
+    use super::*;
+    use solana_sbpf::{
+        aligned_memory::AlignedMemory,
+        memory_region::{AccessViolationHandler, MemoryMapping},
+        test_utils::ExecutionOutcome,
+        vm::{CallFrame, EbpfVm, ExecutionMode},
+    };
+    use std::cell::RefCell;
+
+    pub const PATTERN: u64 = 0x8877665544332211;
+    pub const HEAP_LEN: usize = 64;
+    pub const MAX_CALL_DEPTH: usize = 8;
+
+    /// How a region is set up for a test
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Region {
+        Writable,
+        ReadOnly,
+        Empty,
+        Missing,
+    }
+
+    pub fn stack_byte(offset: usize) -> u8 {
+        (offset * 7 + 1) as u8
+    }
+
+    pub fn heap_byte(offset: usize) -> u8 {
+        (offset * 13 + 5) as u8
+    }
+
+    pub fn config(sbpf_version: SBPFVersion, aligned_memory_mapping: bool) -> Config {
+        Config {
+            enabled_sbpf_versions: sbpf_version..=sbpf_version,
+            aligned_memory_mapping,
+            max_call_depth: MAX_CALL_DEPTH,
+            ..Config::default()
+        }
+    }
+
+    /// Every memory mapping flavor of every version
+    pub fn configs() -> Vec<Config> {
+        let mut configs = Vec::new();
+        for &sbpf_version in SBPFVersion::ALL {
+            configs.push(config(sbpf_version, true));
+            if sbpf_version < SBPFVersion::V4 {
+                configs.push(config(sbpf_version, false));
+            }
+        }
+        configs
+    }
+
+    /// Assembly which loads a 64 bit constant (clobbers r5)
+    pub fn load_constant(register: usize, value: u64) -> String {
+        format!(
+            "mov32 r{register}, {}\nlsh64 r{register}, 32\nmov32 r5, {}\nor64 r{register}, r5\n",
+            (value >> 32) as u32 as i32,
+            value as u32 as i32,
+        )
+    }
+
+    declare_builtin_function!(
+        /// Changes the stack (`which == 0`) or the heap region of the memory mapping
+        SyscallChangeRegion,
+        fn rust(
+            context_object: &mut TestContextObject,
+            which: u64,
+            action: u64,
+            _arg3: u64,
+            _arg4: u64,
+            _arg5: u64,
+        ) -> Result<u64, Box<dyn std::error::Error>> {
+            let vm_addr = if which == 0 {
+                ebpf::MM_STACK_START
+            } else {
+                ebpf::MM_HEAP_START
+            };
+            let mapping = &mut context_object.memory_mapping;
+            let (index, region) = mapping.find_region(vm_addr).unwrap();
+            let host_buffer = region.host_buffer();
+            assert_eq!(region.vm_addr_range().start, vm_addr);
+            let fresh = |fill: u8| &raw mut *Box::leak(vec![fill; host_buffer.len()].into_boxed_slice());
+            unsafe {
+                match action {
+                    // Point it at other host memory
+                    0 => mapping.replace_region(index, MemoryRegion::new(fresh(0xAB), vm_addr))?,
+                    // Halve it
+                    1 => mapping.replace_region(
+                        index,
+                        MemoryRegion::new(host_buffer.get(0..host_buffer.len() / 2).unwrap(), vm_addr),
+                    )?,
+                    // Make it read-only
+                    2 => mapping.replace_region(
+                        index,
+                        MemoryRegion::new(host_buffer.immutable(), vm_addr),
+                    )?,
+                    // Point it at other host memory in place
+                    3 => {
+                        mapping.get_regions_mut()[index].redirect(fresh(0xCD));
+                        mapping.initialize()?;
+                    }
+                    // Make it read-only in place
+                    4 => {
+                        mapping.get_regions_mut()[index].make_immutable();
+                        mapping.initialize()?;
+                    }
+                    // Replace the entire mapping (keeping its address) by one without the region
+                    5 => {
+                        let regions = mapping
+                            .get_regions()
+                            .iter()
+                            .filter(|region| region.vm_addr_range().start != vm_addr)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let config = Config {
+                            aligned_memory_mapping: _arg3 != 0,
+                            ..Config::default()
+                        };
+                        *mapping = MemoryMapping::new(
+                            regions,
+                            &config,
+                            if _arg4 != 0 { SBPFVersion::V4 } else { SBPFVersion::V3 },
+                        )?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok(0)
+        }
+    );
+
+    /// Runs `source` in the interpreter and the JIT with the given stack and heap regions.
+    ///
+    /// Everything [`test_interpreter_and_jit!`] compares must be equal, and the stack and the
+    /// heap contents after the execution as well. The instruction count must be `budget`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        config: &Config,
+        source: &str,
+        budget: u64,
+        stack_region: Region,
+        heap_region: Region,
+        input: &mut [u8],
+        access_violation_handler: fn() -> Option<AccessViolationHandler>,
+        compare_memory: bool,
+    ) -> ProgramResult {
+        let mut loader = BuiltinProgram::new_loader(config.clone());
+        SyscallChangeRegion::register(&mut loader, "change_region").unwrap();
+        #[allow(unused_mut)]
+        let mut executable = assemble::<TestContextObject>(source, Arc::new(loader))
+            .unwrap_or_else(|err| panic!("{}\n{}", err, source));
+        let snapshots = RefCell::new(Vec::new());
+        let result = test_interpreter_and_jit!(
+            override_budget => false,
+            executable,
+            &raw mut input[..],
+            TestContextObject::new(budget),
+            run => |executable, context_object, input_region, mode| {
+                let config = executable.get_config();
+                let sbpf_version = executable.get_sbpf_version();
+                let mut stack =
+                    AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(config.stack_size());
+                let mut heap = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(
+                    if heap_region == Region::Empty { 0 } else { HEAP_LEN },
+                );
+                for (offset, byte) in stack.as_slice_mut().iter_mut().enumerate() {
+                    *byte = stack_byte(offset);
+                }
+                for (offset, byte) in heap.as_slice_mut().iter_mut().enumerate() {
+                    *byte = heap_byte(offset);
+                }
+                let stack_len = stack.len();
+                let mut regions = vec![executable.get_ro_region()];
+                for (region, memory, vm_addr) in [
+                    (stack_region, &mut stack, ebpf::MM_STACK_START),
+                    (heap_region, &mut heap, ebpf::MM_HEAP_START),
+                ] {
+                    match region {
+                        Region::Writable | Region::Empty => regions
+                            .push(MemoryRegion::new(&raw mut *memory.as_slice_mut(), vm_addr)),
+                        Region::ReadOnly => regions
+                            .push(MemoryRegion::new(&raw const *memory.as_slice(), vm_addr)),
+                        Region::Missing => {}
+                    }
+                }
+                regions.push(input_region);
+                context_object.memory_mapping = unsafe {
+                    match access_violation_handler() {
+                        Some(access_violation_handler) => {
+                            MemoryMapping::new_with_access_violation_handler(
+                                regions,
+                                config,
+                                sbpf_version,
+                                access_violation_handler,
+                            )
+                        }
+                        None => MemoryMapping::new(regions, config, sbpf_version),
+                    }
+                }
+                .unwrap();
+                let mut vm = EbpfVm::new(
+                    executable.get_loader().clone(),
+                    sbpf_version,
+                    context_object,
+                    stack_len,
+                );
+                vm.registers[1] = ebpf::MM_INPUT_START;
+                let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
+                let (instruction_count, result) =
+                    vm.execute_program(executable, mode, &mut call_frames);
+                assert!(matches!(
+                    (&*mode, snapshots.borrow().len()),
+                    (ExecutionMode::Interpreted, 0) | (ExecutionMode::Jit, 1)
+                ));
+                let outcome = ExecutionOutcome {
+                    instruction_count,
+                    result,
+                    final_pc: vm.registers[11],
+                    register_trace: vm.register_trace.clone(),
+                    due_insn_count: vm.due_insn_count,
+                };
+                snapshots
+                    .borrow_mut()
+                    .push((stack.as_slice().to_vec(), heap.as_slice().to_vec()));
+                outcome
+            }
+        );
+        let snapshots = snapshots.into_inner();
+        assert_eq!(snapshots.len(), 2);
+        if compare_memory {
+            assert!(
+                snapshots[0] == snapshots[1],
+                "stack or heap of interpreter and JIT diverged\n{}",
+                source
+            );
+        }
+        result
+    }
+
+    pub fn run_simple(
+        config: &Config,
+        source: &str,
+        budget: u64,
+        stack_region: Region,
+        heap_region: Region,
+    ) -> ProgramResult {
+        run(
+            config,
+            source,
+            budget,
+            stack_region,
+            heap_region,
+            &mut [],
+            || None,
+            true,
+        )
+    }
+
+    pub fn assert_ok(result: ProgramResult, expected: u64, context: &str) {
+        match result {
+            ProgramResult::Ok(value) => assert_eq!(value, expected, "{}", context),
+            ProgramResult::Err(err) => panic!("unexpected {:?}\n{}", err, context),
+        }
+    }
+
+    pub fn assert_access_violation(
+        result: ProgramResult,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+        context: &str,
+    ) {
+        match result {
+            ProgramResult::Err(EbpfError::AccessViolation(ty, addr, l, _))
+            | ProgramResult::Err(EbpfError::StackAccessViolation(ty, addr, l, _)) => {
+                assert_eq!((ty, addr, l), (access_type, vm_addr, len), "{}", context)
+            }
+            other => panic!("unexpected {:?}\n{}", other, context),
+        }
+    }
+
+    pub const SIZES: [(u64, &str); 4] = [(1, "b"), (2, "h"), (4, "w"), (8, "dw")];
+    /// Blinded and not blinded ones
+    pub const IMMEDIATES: [i32; 2] = [0x7f, 0x81828384u32 as i32];
+
+    pub fn mask(len: u64) -> u64 {
+        u64::MAX >> (64 - 8 * len)
+    }
+
+    /// Checks all kinds of accesses of `len` bytes at `vm_addr`, expecting them to succeed or not
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_accesses(
+        config: &Config,
+        stack_region: Region,
+        heap_region: Region,
+        vm_addr: u64,
+        len: u64,
+        suffix: &str,
+        loads: bool,
+        stores: bool,
+    ) {
+        // Blinded and not blinded ones
+        for offset in [0i64, 0x7f, -0x80, 0x321, -0x7ff0] {
+            let setup = format!(
+                "{}{}",
+                load_constant(1, vm_addr.wrapping_sub(offset as u64)),
+                load_constant(2, PATTERN),
+            );
+            let context =
+                format!("{config:?} {stack_region:?} {heap_region:?} {vm_addr:#x} {len} {offset}");
+            // Load
+            let source = format!("{setup}ldx{suffix} r0, [r1{offset:+}]\nexit");
+            let result = run_simple(config, &source, 9 + loads as u64, stack_region, heap_region);
+            if loads {
+                assert!(
+                    matches!(result, ProgramResult::Ok(_)),
+                    "{:?} {}",
+                    result,
+                    context
+                );
+            } else {
+                assert_access_violation(result, AccessType::Load, vm_addr, len, &context);
+            }
+            // Store from register
+            let source = format!(
+                "{setup}stx{suffix} [r1{offset:+}], r2\nldx{suffix} r0, [r1{offset:+}]\nexit"
+            );
+            let result = run_simple(
+                config,
+                &source,
+                if stores { 11 } else { 9 },
+                stack_region,
+                heap_region,
+            );
+            if stores {
+                assert_ok(result, PATTERN & mask(len), &context);
+            } else {
+                assert_access_violation(result, AccessType::Store, vm_addr, len, &context);
+            }
+            // Store of immediate
+            for immediate in IMMEDIATES {
+                let source = format!("{setup}st{suffix} [r1{offset:+}], {immediate}\nldx{suffix} r0, [r1{offset:+}]\nexit");
+                let result = run_simple(
+                    config,
+                    &source,
+                    if stores { 11 } else { 9 },
+                    stack_region,
+                    heap_region,
+                );
+                if stores {
+                    assert_ok(result, immediate as i64 as u64 & mask(len), &context);
+                } else {
+                    assert_access_violation(result, AccessType::Store, vm_addr, len, &context);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_direct_access_region_bounds() {
+    use direct_access::*;
+    for config in configs() {
+        for (vm_start, region_len) in [
+            (ebpf::MM_STACK_START, config.stack_size() as u64),
+            (ebpf::MM_HEAP_START, HEAP_LEN as u64),
+        ] {
+            for (len, suffix) in SIZES {
+                let check = |vm_addr: u64, ok: bool| {
+                    check_accesses(
+                        &config,
+                        Region::Writable,
+                        Region::Writable,
+                        vm_addr,
+                        len,
+                        suffix,
+                        ok,
+                        ok,
+                    )
+                };
+                // First and last byte of the region
+                check(vm_start, true);
+                check(vm_start + region_len - len, true);
+                check(vm_start + region_len / 2 - 3, true);
+                // Straddling the end and the start of the region (or just outside for one byte)
+                check(vm_start + region_len - len + 1, false);
+                check(vm_start - 1, false);
+                check(vm_start - len, false);
+                // One byte past the end
+                check(vm_start + region_len, false);
+                // Address wraparound
+                check(u64::MAX, false);
+                check(u64::MAX - len + 1, false);
+                check(vm_start.wrapping_sub(1 << 63), false);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_direct_access_unusual_heap() {
+    use direct_access::*;
+    for config in configs() {
+        for (len, suffix) in SIZES {
+            // Zero-length and missing heap
+            for heap_region in [Region::Empty, Region::Missing] {
+                check_accesses(
+                    &config,
+                    Region::Writable,
+                    heap_region,
+                    ebpf::MM_HEAP_START,
+                    len,
+                    suffix,
+                    false,
+                    false,
+                );
+                check_accesses(
+                    &config,
+                    Region::Writable,
+                    heap_region,
+                    ebpf::MM_STACK_START + 8,
+                    len,
+                    suffix,
+                    true,
+                    true,
+                );
+            }
+            // Read-only heap
+            check_accesses(
+                &config,
+                Region::Writable,
+                Region::ReadOnly,
+                ebpf::MM_HEAP_START + 5,
+                len,
+                suffix,
+                true,
+                false,
+            );
+            check_accesses(
+                &config,
+                Region::Writable,
+                Region::ReadOnly,
+                ebpf::MM_HEAP_START + HEAP_LEN as u64 - len + 1,
+                len,
+                suffix,
+                false,
+                false,
+            );
+            let source = format!(
+                "{}ldx{suffix} r0, [r1+0]\nexit",
+                load_constant(1, ebpf::MM_HEAP_START + 5)
+            );
+            let expected = (0..len).fold(0, |value, index| {
+                value | (heap_byte(5 + index as usize) as u64) << (8 * index)
+            });
+            assert_ok(
+                run_simple(&config, &source, 6, Region::Writable, Region::ReadOnly),
+                expected,
+                &source,
+            );
+        }
+    }
+}
+
+#[test]
+fn test_direct_access_interleaved_with_input() {
+    use direct_access::*;
+    for config in configs() {
+        let source = format!(
+            "mov64 r8, r1
+            {}{}
+            ldxb r2, [r8+3]
+            stxdw [r6+0], r2
+            ldxw r3, [r8+4]
+            stxw [r7+0], r3
+            ldxdw r4, [r6+0]
+            stxb [r8+0], r4
+            ldxh r0, [r7+2]
+            ldxb r2, [r8+0]
+            add64 r0, r2
+            stw [r8+8], 0x11223344
+            ldxw r2, [r8+8]
+            add64 r0, r2
+            sth [r6+6], 0x1234
+            ldxdw r2, [r6+0]
+            add64 r0, r2
+            exit",
+            load_constant(6, ebpf::MM_STACK_START + 0x100),
+            load_constant(7, ebpf::MM_HEAP_START + 8),
+        );
+        let mut input = (1..=32).collect::<Vec<u8>>();
+        let result = run(
+            &config,
+            &source,
+            25,
+            Region::Writable,
+            Region::Writable,
+            &mut input,
+            || None,
+            true,
+        );
+        assert_ok(result, 0x1234000011223B53, &source);
+        assert_eq!(input[0], 4);
+        assert_eq!(input[8..12], [0x44, 0x33, 0x22, 0x11]);
+    }
+}
+
+#[test]
+fn test_direct_access_exceeded_max_instructions() {
+    use direct_access::*;
+    for config in configs() {
+        // The budget runs out in the middle of a linear run of direct accesses
+        let source = format!(
+            "{}{}
+            stxdw [r6+0], r6
+            stxdw [r7+0], r6
+            ldxdw r0, [r6+0]
+            stdw [r6+8], 1
+            stdw [r7+8], 0x12345678
+            ldxdw r0, [r7+8]
+            ja +0
+            exit",
+            load_constant(6, ebpf::MM_STACK_START + 0x100),
+            load_constant(7, ebpf::MM_HEAP_START + 8),
+        );
+        for budget in 8..16 {
+            // The stack and heap of the JIT can be ahead by the stores up to the next branch
+            let result = run(
+                &config,
+                &source,
+                budget,
+                Region::Writable,
+                Region::Writable,
+                &mut [],
+                || None,
+                false,
+            );
+            assert!(
+                matches!(
+                    result,
+                    ProgramResult::Err(EbpfError::ExceededMaxInstructions)
+                ),
+                "{:?}",
+                result
+            );
+        }
+        assert_ok(
+            run_simple(&config, &source, 16, Region::Writable, Region::Writable),
+            0x12345678,
+            &source,
+        );
+        // ... and right before a checked access which fails
+        let source = format!(
+            "{}{}
+            stxdw [r6+0], r6
+            stxdw [r7+60], r6
+            exit",
+            load_constant(6, ebpf::MM_STACK_START + 0x100),
+            load_constant(7, ebpf::MM_HEAP_START),
+        );
+        for budget in 8..10 {
+            let result = run(
+                &config,
+                &source,
+                budget,
+                Region::Writable,
+                Region::Writable,
+                &mut [],
+                || None,
+                false,
+            );
+            assert!(
+                matches!(
+                    result,
+                    ProgramResult::Err(EbpfError::ExceededMaxInstructions)
+                ),
+                "{:?}",
+                result
+            );
+        }
+        let result = run_simple(&config, &source, 10, Region::Writable, Region::Writable);
+        assert_access_violation(
+            result,
+            AccessType::Store,
+            ebpf::MM_HEAP_START + 60,
+            8,
+            &source,
+        );
+    }
+}
+
+#[test]
+fn test_direct_access_region_changed_by_syscall() {
+    use direct_access::*;
+    for config in configs() {
+        let sbpf_version = *config.enabled_sbpf_versions.end();
+        for (which, vm_start, old_byte) in [
+            (0, ebpf::MM_STACK_START, stack_byte(8)),
+            (1, ebpf::MM_HEAP_START, heap_byte(8)),
+        ] {
+            let region_len = if which == 0 {
+                config.stack_size() as u64
+            } else {
+                HEAP_LEN as u64
+            };
+            let setup = format!(
+                "{}
+                ldxb r7, [r6+8]
+                stb [r6+9], 0x11
+                mov64 r1, {which}",
+                load_constant(6, vm_start),
+            );
+            // Redirected to other host memory: The old one must not be accessed anymore
+            for (action, new_byte) in [(0, 0xAB), (3, 0xCD)] {
+                let source = format!(
+                    "{setup}
+                    mov64 r2, {action}
+                    syscall change_region
+                    ldxb r0, [r6+8]
+                    lsh64 r0, 8
+                    or64 r0, r7
+                    stb [r6+9], 0x22
+                    ldxb r1, [r6+9]
+                    lsh64 r1, 16
+                    or64 r0, r1
+                    exit"
+                );
+                let result = run_simple(&config, &source, 17, Region::Writable, Region::Writable);
+                assert_ok(
+                    result,
+                    0x220000 | (new_byte << 8) | old_byte as u64,
+                    &source,
+                );
+            }
+            // Halved: The second half must not be accessible anymore
+            for (offset, ok) in [
+                (region_len / 2 - 8, true),
+                (region_len / 2 - 7, false),
+                (region_len - 8, false),
+            ] {
+                let source = format!(
+                    "{setup}
+                    mov64 r2, 1
+                    {}
+                    stxdw [r8+0], r8
+                    syscall change_region
+                    stxdw [r8+0], r6
+                    ldxdw r0, [r8+0]
+                    exit",
+                    load_constant(8, vm_start + offset),
+                );
+                let result = run_simple(
+                    &config,
+                    &source,
+                    if ok { 17 } else { 15 },
+                    Region::Writable,
+                    Region::Writable,
+                );
+                if ok {
+                    assert_ok(result, vm_start, &source);
+                } else {
+                    assert_access_violation(
+                        result,
+                        AccessType::Store,
+                        vm_start + offset,
+                        8,
+                        &source,
+                    );
+                }
+            }
+            // Made read-only: Loads still work, stores do not
+            for action in [2, 4] {
+                let source = format!(
+                    "{setup}
+                    mov64 r2, {action}
+                    syscall change_region
+                    ldxb r0, [r6+9]
+                    add64 r0, r7
+                    exit"
+                );
+                let result = run_simple(&config, &source, 12, Region::Writable, Region::Writable);
+                assert_ok(result, 0x11 + old_byte as u64, &source);
+                let source = format!(
+                    "{setup}
+                    mov64 r2, {action}
+                    syscall change_region
+                    ldxb r0, [r6+9]
+                    stb [r6+9], 0x22
+                    exit"
+                );
+                let result = run_simple(&config, &source, 11, Region::Writable, Region::Writable);
+                assert_access_violation(result, AccessType::Store, vm_start + 9, 1, &source);
+            }
+            // The mapping replaced by another one which does not have the region
+            let source = format!(
+                "{setup}
+                mov64 r2, 5
+                mov64 r3, {}
+                mov64 r4, {}
+                syscall change_region
+                ldxb r0, [r6+9]
+                exit",
+                config.aligned_memory_mapping as u64,
+                (sbpf_version == SBPFVersion::V4) as u64,
+            );
+            let result = run_simple(&config, &source, 12, Region::Writable, Region::Writable);
+            assert_access_violation(result, AccessType::Load, vm_start + 9, 1, &source);
+        }
+    }
+}
+
+#[test]
+fn test_direct_access_region_changed_by_access_violation_handler() {
+    use direct_access::*;
+    use std::{cell::RefCell, rc::Rc};
+    for config in configs() {
+        // The heap starts out read-only. The first store to it invokes the handler, which redirects
+        // the region to a writable copy. All accesses after that are direct ones to the copy.
+        let source = format!(
+            "{}
+            ldxb r7, [r6+8]
+            stb [r6+8], 0x11
+            ldxb r0, [r6+8]
+            lsh64 r0, 8
+            or64 r0, r7
+            stxdw [r6+16], r0
+            ldxdw r1, [r6+16]
+            add64 r0, r1
+            ldxb r2, [r6+9]
+            lsh64 r2, 32
+            or64 r0, r2
+            exit",
+            load_constant(6, ebpf::MM_HEAP_START),
+        );
+        let result = run(
+            &config,
+            &source,
+            16,
+            Region::Writable,
+            Region::ReadOnly,
+            &mut [],
+            || {
+                let copy = Rc::new(RefCell::new(Vec::new()));
+                Some(Box::new(
+                    move |_context_object, region, _, access_type, _, _| {
+                        assert_eq!(access_type, AccessType::Store);
+                        assert_eq!(region.vm_addr_range().start, ebpf::MM_HEAP_START);
+                        let mut copy = copy.borrow_mut();
+                        assert!(copy.is_empty());
+                        // SAFETY: `copy` is kept alive by the handler for as long as the mapping is.
+                        unsafe {
+                            copy.extend_from_slice(&*region.host_buffer().ptr());
+                            region.redirect(&raw mut copy[..]);
+                        }
+                    },
+                ))
+            },
+            true,
+        );
+        let expected = ((0x1100 | heap_byte(8) as u64) * 2) | (heap_byte(9) as u64) << 32;
+        assert_ok(result, expected, &source);
+    }
+}

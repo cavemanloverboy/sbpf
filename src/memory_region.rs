@@ -641,7 +641,32 @@ pub struct MemoryMapping {
     /// Executable sbpf_version
     sbpf_version: SBPFVersion,
     initialized: bool,
+    /// See [`Self::generation`]
+    generation: u64,
     ty: MemoryMappingType,
+}
+
+/// Returns a value which no other call in this process returns (and which is never zero)
+fn next_generation() -> u64 {
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    // Every thread takes whole blocks from the global counter, so that this stays cheap and
+    // does not bounce a cache line between threads which set up mappings concurrently.
+    const BLOCK_SIZE: u64 = 1 << 16;
+    static NEXT_BLOCK: AtomicU64 = AtomicU64::new(BLOCK_SIZE);
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(0) };
+    }
+    NEXT.with(|next| {
+        let mut generation = next.get();
+        if generation % BLOCK_SIZE == 0 {
+            generation = NEXT_BLOCK.fetch_add(BLOCK_SIZE, Ordering::Relaxed);
+        }
+        next.set(generation.wrapping_add(1));
+        generation
+    })
 }
 
 impl fmt::Debug for MemoryMapping {
@@ -724,6 +749,7 @@ impl MemoryMapping {
             stack_frame_size: config.stack_frame_size as i64,
             sbpf_version,
             initialized: false,
+            generation: next_generation(),
             ty,
         }
     }
@@ -882,6 +908,78 @@ impl MemoryMapping {
         }
     }
 
+    /// Describes the writable region which starts exactly at `vm_start` for the JIT's inline
+    /// memory accesses, as `(host address of its first byte, length in bytes)`.
+    ///
+    /// The returned range is a subset of what [`Self::map_fast`] accepts for both
+    /// [`AccessType::Load`] and [`AccessType::Store`]: every access `[vm_addr, vm_addr + n)`
+    /// inside `[vm_start, vm_start + length)` would be resolved by [`Self::find_region`] to this
+    /// very region, pass the writability check and stay inside its host buffer. A length of
+    /// zero is returned if there is no such region (missing, read-only, empty, or the mapping
+    /// is not initialized), which sends every access to the checked path.
+    ///
+    /// `index_hint` remembers where the region was found the last time.
+    #[inline]
+    pub(crate) fn direct_access_region(&self, vm_start: u64, index_hint: &mut usize) -> (u64, u64) {
+        const NONE: (u64, u64) = (0, 0);
+        if !self.initialized {
+            return NONE;
+        }
+        let (region, max_len) = match &self.ty {
+            MemoryMappingType::Aligned(inner) => {
+                // `AlignedMemoryMapping::find_region` selects the region by the upper bits of
+                // the address alone, so the region must sit in the slot of `vm_start` and only
+                // the addresses up to the end of that slot belong to it.
+                let bits = inner.virtual_address_bits;
+                if bits >= u64::BITS {
+                    return NONE;
+                }
+                let index = vm_start.wrapping_shr(bits) as usize;
+                let Some(region) = inner.regions.get(index) else {
+                    return NONE;
+                };
+                let slot_size = 1u64.wrapping_shl(bits);
+                (
+                    region,
+                    slot_size.wrapping_sub(vm_start & slot_size.wrapping_sub(1)),
+                )
+            }
+            MemoryMappingType::Unaligned(inner) => {
+                // `UnalignedMemoryMapping::find_region` selects the last region (in sorted
+                // order) which starts at or below the address.
+                let regions = &inner.regions;
+                let next_start = |index: usize| {
+                    regions
+                        .get(index.wrapping_add(1))
+                        .map_or(u64::MAX, |next| next.vm_addr)
+                };
+                let mut index = *index_hint;
+                if !regions.get(index).is_some_and(|region| {
+                    region.vm_addr == vm_start && next_start(index) > vm_start
+                }) {
+                    let Some(found) = regions
+                        .partition_point(|region| region.vm_addr <= vm_start)
+                        .checked_sub(1)
+                    else {
+                        return NONE;
+                    };
+                    index = found;
+                    *index_hint = index;
+                }
+                // Safety: both branches above leave an in bounds index
+                let region = &regions[index];
+                (region, next_start(index).saturating_sub(vm_start))
+            }
+        };
+        match region.host {
+            HostBuffer::Mutable(host) if region.vm_addr == vm_start => (
+                host.cast::<u8>().expose_provenance() as u64,
+                (host.len() as u64).min(max_len),
+            ),
+            _ => NONE,
+        }
+    }
+
     /// Returns the `MemoryRegion`s in this mapping.
     #[inline(always)]
     pub fn get_regions(&self) -> &[MemoryRegion] {
@@ -898,6 +996,7 @@ impl MemoryMapping {
     /// again with [`Self::initialize`] before further use.
     pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
         self.initialized = false;
+        self.generation = next_generation();
 
         let regions = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.regions.as_mut_slice(),
@@ -929,6 +1028,7 @@ impl MemoryMapping {
         {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
+        self.generation = next_generation();
         match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
             MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
@@ -937,6 +1037,7 @@ impl MemoryMapping {
 
     /// Initialize the MemoryMapping
     pub fn initialize(&mut self) -> Result<(), EbpfError> {
+        self.generation = next_generation();
         let result = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.initialize(),
             MemoryMappingType::Unaligned(inner) => inner.initialize(),
@@ -944,6 +1045,25 @@ impl MemoryMapping {
         self.initialized = result.is_ok();
         result
     }
+
+    /// Identifies the state of the regions of this mapping.
+    ///
+    /// The value changes with everything which can change which host memory a guest address
+    /// maps to or whether it may be accessed: [`Self::initialize`], [`Self::replace_region`]
+    /// (which is also how a region modified by the [`AccessViolationHandler`] gets back into
+    /// the mapping) and [`Self::get_regions_mut`] (the only way to reach a
+    /// [`MemoryRegion::redirect`] or [`MemoryRegion::make_immutable`] of a region inside of a
+    /// mapping; the mapping stays uninitialized until the next [`Self::initialize`]). No two
+    /// states of any two mappings in the process share a value, thus a mapping which is
+    /// replaced wholesale by another one is told apart as well.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Offset of the field behind [`Self::generation`] for the JIT
+    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+    pub(crate) const GENERATION_OFFSET: usize = mem::offset_of!(MemoryMapping, generation);
 
     #[cold]
     #[inline(never)]

@@ -740,6 +740,48 @@ impl X86Instruction {
         }
     }
 
+    /// Jump to a near relative destination (8 bit displacement) on condition
+    ///
+    /// `opcode` is the one of the long form (`0x80 | condition`), as taken by
+    /// [`Self::conditional_jump_immediate`].
+    pub const fn conditional_jump_short(opcode: u8, relative_destination: i8) -> Self {
+        Self {
+            size: OperandSize::S32,
+            opcode: 0x70 | (opcode & 0xf),
+            modrm: false,
+            immediate_size: OperandSize::S8,
+            immediate: relative_destination as i64,
+            ..Self::DEFAULT
+        }
+    }
+
+    /// XOR a sign-extended immediate into [destination + offset]
+    pub const fn xor_immediate_indirect(
+        size: OperandSize,
+        destination: X86Register,
+        indirect: X86IndirectAccess,
+        immediate: i64,
+    ) -> Self {
+        exclude_operand_sizes!(size, OperandSize::S0);
+        Self {
+            size,
+            opcode: match size {
+                OperandSize::S8 => 0x80,
+                _ => 0x81,
+            },
+            first_operand: 6,
+            second_operand: destination as u8,
+            indirect: Some(indirect),
+            immediate_size: if let OperandSize::S64 = size {
+                OperandSize::S32
+            } else {
+                size
+            },
+            immediate,
+            ..Self::DEFAULT
+        }
+    }
+
     /// Jump to relative destination
     pub const fn jump_immediate(relative_destination: i32) -> Self {
         Self {
