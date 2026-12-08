@@ -42,7 +42,7 @@ use crate::{
 /// The maximum machine code length in bytes of a program with no guest instructions
 pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 4096;
 /// The maximum machine code length in bytes of a single guest instruction
-pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 140;
+pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 160;
 /// The maximum machine code length in bytes of the out of line part of a memory access
 /// (which is included in [`MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION`])
 const MAX_SLOW_PATH_STUB_MACHINE_CODE_LENGTH: usize = 56;
