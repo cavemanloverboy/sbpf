@@ -525,7 +525,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             match (version.static_syscalls(), src.0) {
                 (false, _) => invoke_support(out, SupportingCode::get().v0v1v2_call_imm),
                 (true, 1) => invoke_support(out, SupportingCode::get().call_imm),
-                (true, 0) => invoke_support(out, SupportingCode::get().syscall),
+                (true, 0) => out.bpf_static_syscall(),
                 (true, _) => x64asm!(out; jmp ->sig_invalid_insn),
             }
         }
@@ -679,6 +679,29 @@ pub(in crate::codegen) fn jit_taken_branch<G: Generator + ?Sized>(
 ) {
     adjust_meter_for_taken_branch(out, next_insn_in_temp);
     x64asm!(out; jmp ->template_taken_branch);
+}
+
+/// [`Generator::bpf_static_syscall`] for JIT templates.
+///
+/// The function is resolved as the template is instantiated.
+pub(in crate::codegen) fn jit_static_syscall<G: Generator + ?Sized>(out: &mut G) {
+    let support = i32::try_from(SupportingCode::get().jit_syscall).unwrap();
+    x64asm!(out
+        // As in `invoke_support`, except that `rax` is an argument, so the support is called
+        // through the pointer to it.
+        ; push RINSN
+        ; mov eax, DWORD 0
+        ;; out.template_reloc(TemplateRelocationKind::SyscallFunction, 0, 4, 0, ABSOLUTE_DWORD)
+        ; call QWORD [DWORD support]
+        ; pop RINSN
+    );
+}
+
+/// [`Generator::bpf_static_syscall`] for interpreter steps.
+///
+/// The function is looked up by the key in the instruction.
+pub(in crate::codegen) fn interpreter_static_syscall<G: Generator + ?Sized>(out: &mut G) {
+    invoke_support(out, SupportingCode::get().syscall);
 }
 
 /// [`Generator::bpf_taken_branch`] for interpreter steps.

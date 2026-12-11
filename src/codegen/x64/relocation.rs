@@ -37,6 +37,9 @@ pub(in crate::codegen) enum TemplateRelocationKind {
     /// they are. The code that uses the field makes up for the key with what it takes from the
     /// `Frame`, see `Frame::cache_memory`.
     MemOffset,
+    /// Where in the `SyscallTable` of the loader the built-in function is that the `imm` of the
+    /// BPF instruction is the key of, see `SyscallTable::function_offset`.
+    SyscallFunction,
 }
 
 /// The key of [`TemplateRelocationKind::MemOffset`] for a program with the given
@@ -91,7 +94,9 @@ impl TemplateRelocation {
             TemplateRelocationKind::TakenBranch
             | TemplateRelocationKind::SigInvalidInsn
             | TemplateRelocationKind::SigMeterExceeded => true,
-            TemplateRelocationKind::InsnOffset | TemplateRelocationKind::MemOffset => false,
+            TemplateRelocationKind::InsnOffset
+            | TemplateRelocationKind::MemOffset
+            | TemplateRelocationKind::SyscallFunction => false,
         };
         assert!(
             match patch.relocation.kind() {
@@ -161,6 +166,9 @@ impl TemplateRelocation {
             TemplateRelocationKind::SigMeterExceeded => {
                 (at.island[IslandEntry::SigMeterExceeded as usize] as i64)
                     .wrapping_sub(at.position as i64)
+            }
+            TemplateRelocationKind::SyscallFunction => {
+                i64::from(at.syscalls.function_offset(at.imm))
             }
         };
         add_to_field(template, out, usize::from(self.field), target);

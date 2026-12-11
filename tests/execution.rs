@@ -31,7 +31,7 @@ use solana_sbpf::{
         TCP_SACK_MATCH, TCP_SACK_NOMATCH,
     },
     verifier::RequisiteVerifier,
-    vm::{Config, ContextObject},
+    vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
 };
 use std::{fs::File, io::Read, sync::Arc};
 
@@ -2873,6 +2873,476 @@ fn test_call_memfrob() {
         TestContextObject::new(8),
         ProgramResult::Ok(0x102292e2f2c0708),
     );
+}
+
+/// Consumes its first argument from the budget and returns what then remains of it, which makes
+/// what had been charged for the instructions up to the syscall a part of the result.
+struct SyscallConsume;
+
+impl BuiltinFunctionDefinition<TestContextObject> for SyscallConsume {
+    type Error = Box<dyn std::error::Error>;
+
+    fn rust(
+        context_object: &mut TestContextObject,
+        amount: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: u64,
+    ) -> Result<u64, Self::Error> {
+        context_object.consume(amount);
+        Ok(context_object.get_remaining())
+    }
+}
+
+#[test]
+fn test_syscall_consumes_budget() {
+    // 9 instructions, and the syscalls consume another 10 and 5.
+    test_syscall_asm!(
+        "
+        mov64 r6, 0
+        mov64 r1, 10
+        syscall bpf_syscall_consume
+        add64 r6, r0
+        mov64 r1, 5
+        syscall bpf_syscall_consume
+        add64 r6, r0
+        mov64 r0, r6
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(24),
+        // `24 - 3 - 10` and `24 - 6 - 15` were left after the syscalls.
+        ProgramResult::Ok(11 + 3),
+    );
+}
+
+#[test]
+fn test_syscall_consumes_remaining_budget() {
+    // The syscall leaves just enough for the two instructions after it, ...
+    test_syscall_asm!(
+        "
+        mov64 r1, 4
+        syscall bpf_syscall_consume
+        add64 r0, 1
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(8),
+        ProgramResult::Ok(3),
+    );
+    // ... for one of them, ...
+    test_syscall_asm!(
+        "
+        mov64 r1, 5
+        syscall bpf_syscall_consume
+        add64 r0, 1
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(8),
+        ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+    );
+    // ... nothing at all, ...
+    test_syscall_asm!(
+        "
+        mov64 r1, 6
+        syscall bpf_syscall_consume
+        add64 r0, 1
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(8),
+        ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+    );
+    // ... or tries to consume more than there is.
+    test_syscall_asm!(
+        "
+        mov64 r1, 1000
+        syscall bpf_syscall_consume
+        add64 r0, 1
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(8),
+        ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+    );
+}
+
+#[test]
+fn test_syscall_with_budget_exhausted() {
+    // The syscall is the last instruction within the budget, so it is executed, and what follows
+    // it is not.
+    test_syscall_asm!(
+        "
+        mov64 r1, 0
+        syscall bpf_syscall_consume
+        add64 r0, 1
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(2),
+        ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+    );
+    // Likewise in a function, where the budget must not be mistaken for that of the caller.
+    test_syscall_asm!(
+        "
+        mov64 r1, 0
+        call function_foo
+        add64 r0, 1
+        exit
+        function_foo:
+        syscall bpf_syscall_consume
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_consume" => SyscallConsume,
+        ),
+        TestContextObject::new(3),
+        ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+    );
+    // A failing syscall that is the last instruction within the budget reports its own error.
+    test_syscall_asm!(
+        "
+        mov64 r1, 0
+        call function_foo
+        exit
+        function_foo:
+        syscall bpf_syscall_err
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_err" => SyscallErr,
+        ),
+        TestContextObject::new(3),
+        ProgramResult::Err(EbpfError::SyscallError(Box::new(EbpfError::DivideByZero))),
+    );
+}
+
+#[test]
+fn test_syscall_in_nested_internal_calls() {
+    test_syscall_asm!(
+        "
+        mov64 r6, 0x100000
+        mov64 r7, 0x200000
+        mov64 r1, 1
+        call function_a
+        add64 r0, r6
+        add64 r0, r7
+        exit
+        function_a:
+        mov64 r6, 0x1000
+        stxdw [r10-8], r6
+        call function_b
+        ldxdw r2, [r10-8]
+        add64 r0, r2
+        add64 r0, r6
+        exit
+        function_b:
+        mov64 r7, 0x10
+        stxdw [r10-16], r7
+        mov64 r2, 2
+        mov64 r3, 3
+        mov64 r4, 4
+        mov64 r5, 5
+        syscall bpf_gather_bytes
+        ldxdw r3, [r10-16]
+        add64 r0, r3
+        add64 r0, r7
+        add64 r0, r1
+        add64 r0, r5
+        exit",
+        NO_INPUT,
+        (
+            "bpf_gather_bytes" => test_syscalls::SyscallGatherBytes,
+        ),
+        TestContextObject::new(27),
+        ProgramResult::Ok(0x0102030405 + 0x10 + 0x10 + 1 + 5 + 0x1000 + 0x1000 + 0x300000),
+    );
+}
+
+#[test]
+fn test_err_syscall_error_in_nested_internal_calls() {
+    test_syscall_asm!(
+        "
+        mov64 r1, 1
+        call function_a
+        exit
+        function_a:
+        mov64 r6, 5
+        call function_b
+        exit
+        function_b:
+        mov64 r0, 7
+        syscall bpf_syscall_err
+        exit",
+        NO_INPUT,
+        (
+            "bpf_syscall_err" => SyscallErr,
+        ),
+        TestContextObject::new(6),
+        ProgramResult::Err(EbpfError::SyscallError(Box::new(EbpfError::DivideByZero))),
+    );
+}
+
+/// Returns a mix of `N` and all of its arguments, see [`mix`].
+struct SyscallMix<const N: u64>;
+
+impl<const N: u64> BuiltinFunctionDefinition<TestContextObject> for SyscallMix<N> {
+    type Error = Box<dyn std::error::Error>;
+
+    fn rust(
+        _: &mut TestContextObject,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+    ) -> Result<u64, Self::Error> {
+        Ok(mix(N, [a, b, c, d, e]))
+    }
+}
+
+fn mix(n: u64, arguments: [u64; 5]) -> u64 {
+    arguments.iter().fold(n.wrapping_add(1), |mixed, argument| {
+        mixed.wrapping_mul(0x100_0000_01b3) ^ argument
+    })
+}
+
+/// Registers `SyscallMix::<N>` as `mix_N` for each `N` given. Evaluates to the list of them.
+macro_rules! register_mix_syscalls {
+    ($loader:expr, $($n:literal)*) => {{
+        $(SyscallMix::<$n>::register(&mut $loader, concat!("mix_", $n)).unwrap();)*
+        [$($n as u64),*]
+    }};
+}
+
+#[test]
+fn test_many_syscalls() {
+    // Every syscall of a loader with many of them is called, in two different orders, each with
+    // all five arguments and the result of the one before it.
+    for &sbpf_version in SBPFVersion::ALL {
+        let mut loader = BuiltinProgram::new_loader(Config {
+            enabled_sbpf_versions: sbpf_version..=sbpf_version,
+            ..Config::default()
+        });
+        let syscalls = register_mix_syscalls!(
+            loader,
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23
+            24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+        );
+        let order: Vec<u64> = syscalls
+            .iter()
+            .chain(syscalls.iter().rev().step_by(3))
+            .copied()
+            .collect();
+        let mut source = String::from("mov64 r6, 0\n");
+        let mut expected = 0;
+        for &n in &order {
+            source.push_str(&format!(
+                "
+                mov64 r1, {n}
+                mov64 r2, r6
+                mov64 r3, 3
+                mov64 r4, 4
+                mov64 r5, 5
+                syscall mix_{n}
+                mov64 r6, r0"
+            ));
+            expected = mix(n, [n, expected, 3, 4, 5]);
+        }
+        source.push_str(
+            "
+            mov64 r0, r6
+            exit",
+        );
+        #[allow(unused_mut)]
+        let mut executable = assemble(&source, Arc::new(loader)).unwrap();
+        test_interpreter_and_jit!(
+            executable,
+            NO_INPUT,
+            TestContextObject::new(3 + 7 * order.len() as u64),
+            ProgramResult::Ok(expected),
+        );
+    }
+}
+
+#[test]
+fn test_err_syscall_unregistered() {
+    // A `CALL_IMM` with a key that is neither a syscall of the loader (which has others) nor a
+    // function of the program. The meter is checked before the error.
+    let registered = ebpf::hash_symbol_name(b"bpf_gather_bytes");
+    for &sbpf_version in SBPFVersion::ALL {
+        let mut loader = BuiltinProgram::new_loader(Config {
+            enabled_sbpf_versions: sbpf_version..=sbpf_version,
+            ..Config::default()
+        });
+        test_syscalls::SyscallGatherBytes::register(&mut loader, "bpf_gather_bytes").unwrap();
+        test_syscalls::SyscallMemFrob::register(&mut loader, "bpf_mem_frob").unwrap();
+        SyscallErr::register(&mut loader, "bpf_syscall_err").unwrap();
+        let loader = Arc::new(loader);
+        for key in [
+            0,
+            1,
+            u32::MAX,
+            ebpf::hash_symbol_name(b"unregistered"),
+            registered ^ 1,
+            registered ^ 1 << 31,
+            registered.rotate_left(16),
+        ] {
+            let mut prog = [
+                [0xb7, 0x00, 0, 0, 0, 0, 0, 0], // mov64 r0, 0
+                [0xb7, 0x01, 0, 0, 1, 0, 0, 0], // mov64 r1, 1
+                [0x85, 0x00, 0, 0, 0, 0, 0, 0], // call imm (a syscall where they are static)
+                [0x95, 0, 0, 0, 0, 0, 0, 0],    // exit
+            ]
+            .concat();
+            LittleEndian::write_u32(&mut prog[20..], key);
+            for (budget, expected) in [
+                (2, EbpfError::ExceededMaxInstructions),
+                (3, EbpfError::UnsupportedInstruction),
+            ] {
+                #[allow(unused_mut)]
+                let mut executable = Executable::<TestContextObject>::from_text_bytes(
+                    &prog,
+                    loader.clone(),
+                    sbpf_version,
+                    FunctionRegistry::default(),
+                )
+                .unwrap();
+                test_interpreter_and_jit!(
+                    executable,
+                    NO_INPUT,
+                    TestContextObject::new(budget),
+                    ProgramResult::Err(expected),
+                );
+            }
+        }
+    }
+}
+
+/// Returns what a built-in function gets to see of the VM besides its arguments, as selected by
+/// the first one.
+fn syscall_peek(
+    mut vm: EncryptedHostAddressToEbpfVm<TestContextObject>,
+    selector: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: u64,
+) {
+    // SAFETY: there are no other references to the VM while a built-in function runs.
+    unsafe {
+        vm.with_vm(|vm| {
+            let seen = match selector {
+                0..=5 => vm.registers[selector as usize],
+                6 => vm.due_insn_count,
+                7 => vm.previous_instruction_meter,
+                _ => vm.context().get_remaining(),
+            };
+            vm.program_result = ProgramResult::Ok(seen);
+        })
+    }
+}
+
+#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[test]
+fn test_syscall_sees_vm_state() {
+    use solana_sbpf::vm::{CallFrame, ExecutionMode};
+    // Not compared with the other JIT compiler, which does not store the registers in the VM for
+    // syscalls.
+    const BUDGET: u64 = 100;
+    for sbpf_version in [SBPFVersion::V0, SBPFVersion::V3] {
+        let mut loader = BuiltinProgram::new_loader(Config {
+            enabled_sbpf_versions: sbpf_version..=sbpf_version,
+            ..Config::default()
+        });
+        loader
+            .register_function(
+                "bpf_syscall_peek",
+                (syscall_peek, |jit| jit.emit_external_call(syscall_peek)),
+            )
+            .unwrap();
+        let loader = Arc::new(loader);
+        for (selector, expected) in [
+            // r0 to r5.
+            (0, 0x10),
+            (1, 1),
+            (2, 0x12),
+            (3, 0x13),
+            (4, 0x14),
+            (5, 0x15),
+            // The budget of the previous syscall and how much of it has been used since, which
+            // `with_vm` has consumed.
+            (6, 6),
+            (7, BUDGET - 8),
+            (8, BUDGET - 14),
+        ] {
+            let executable = assemble::<TestContextObject>(
+                &format!(
+                    "
+                    mov64 r6, 0x66
+                    call function_foo
+                    exit
+                    function_foo:
+                    mov64 r1, 8
+                    mov64 r2, 0x12
+                    mov64 r3, 0x13
+                    mov64 r4, 0x14
+                    mov64 r5, 0x15
+                    syscall bpf_syscall_peek
+                    mov64 r0, 0x10
+                    mov64 r1, {selector}
+                    add64 r6, 1
+                    add64 r6, 1
+                    add64 r6, 1
+                    syscall bpf_syscall_peek
+                    exit"
+                ),
+                loader.clone(),
+            )
+            .unwrap();
+            executable.parrot_compile().unwrap();
+            for (name, mode) in [
+                ("interpreter", ExecutionMode::Interpreted),
+                ("parrot jit", ExecutionMode::Jit),
+                ("parrot interpreter", ExecutionMode::ParrotInterpreted),
+            ] {
+                let mut context_object = TestContextObject::new(BUDGET);
+                create_vm!(
+                    vm,
+                    &executable,
+                    &mut context_object,
+                    stack,
+                    heap,
+                    vec![],
+                    None
+                );
+                let mut mode = mode;
+                let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
+                let (instruction_count, result) =
+                    vm.execute_program(&executable, &mut mode, &mut call_frames);
+                assert_eq!(
+                    format!("{result:?}"),
+                    format!("{:?}", ProgramResult::Ok(expected)),
+                    "{name} {sbpf_version:?} selector {selector}"
+                );
+                assert_eq!(instruction_count, 16, "{name}");
+            }
+        }
+    }
 }
 
 declare_builtin_function!(

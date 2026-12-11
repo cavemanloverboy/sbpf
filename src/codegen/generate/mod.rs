@@ -226,6 +226,10 @@ pub(super) trait Generator {
     /// the address of the next instruction (from `load_next_insn_addr`).
     fn bpf_taken_branch(&mut self, next_insn_in_temp: bool);
 
+    /// Generate the code for a syscall of the versions with static syscalls, with the address of
+    /// the next instruction in `RTEMP` (from `load_next_insn_addr`).
+    fn bpf_static_syscall(&mut self);
+
     /// The code generated so far checks the instruction meter.
     fn meter_checked(&mut self);
 

@@ -93,7 +93,10 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         text_section_len: bpf.len() as u64,
         text_section_host_to_vm: bpf_vm_addr.wrapping_sub(bpf.as_ptr() as u64),
         jit_pc_section,
-        call_dispatcher: host::call_dispatcher::<C>(version),
+        // From the loader of the executable rather than `vm.loader` (they are meant to be the
+        // same), as that one is certain to outlive the execution.
+        syscalls: executable.get_loader().syscall_table().as_ptr(),
+        invoke_builtin: host::invoke_builtin::<C> as *const u8,
         memory_functions: host::MemoryFunctions::<C>::get(),
         function_registry: std::ptr::from_ref(executable.get_function_registry()).cast(),
         mem_offset_key,
@@ -445,8 +448,10 @@ pub(super) struct Frame {
     /// For the JIT output: offset in `jit_text_section` of the machine code for each instruction
     /// of `text_section`. Null for the interpreter.
     pub(super) jit_pc_section: *const u32,
-    /// See [`host::call_dispatcher`].
-    pub(super) call_dispatcher: *const u8,
+    /// The [`SyscallTable`](crate::codegen::SyscallTable) of the loader.
+    pub(super) syscalls: *const u64,
+    /// See [`host::invoke_builtin`]. Unused where the built-in functions are called directly.
+    pub(super) invoke_builtin: *const u8,
     /// See [`host::MemoryFunctions`].
     pub(super) memory_functions: *const u8,
     /// The `FunctionRegistry<usize>` of the executable.

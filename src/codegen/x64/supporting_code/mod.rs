@@ -25,8 +25,11 @@ pub(in crate::codegen) struct SupportingCode {
     /// `CALL_REG` of the versions that have the register of the target in the instruction (SBPFv2
     /// and v3 onwards). One helper for each register containing the callee.
     pub(super) callx: [u32; Reg::COUNT],
-    /// Syscall trampoline.
+    /// Syscall, looking up the function by the key in the instruction.
     pub(super) syscall: u32,
+    /// Where the address is of the support for a syscall that the JIT compiler has resolved, which
+    /// expects what `SyscallTable::function_offset` returns for the key in `eax`.
+    pub(super) jit_syscall: u32,
     /// Append registers and the pc at `RTEMP` to `vm.register_trace`.
     #[cfg(feature = "tracer")]
     pub(super) trace: u32,
@@ -70,7 +73,7 @@ impl SupportingCode {
         let v0v1v2_call_imm = Self::v0v1v2_call_imm(&mut out, base);
         let (v0v1_callx, callx) = Self::callx(&mut out, base);
         let memory = MemoryHelpers::generate(&mut out, base);
-        let syscall = Self::syscall(&mut out, base);
+        let (syscall, jit_syscall) = Self::syscall(&mut out, base);
         #[cfg(feature = "tracer")]
         let trace = Self::trace(&mut out, base);
         let entry_point = entry::entry_point(&mut out, base);
@@ -89,6 +92,7 @@ impl SupportingCode {
             v0v1v2_call_imm,
             v0v1_callx,
             syscall,
+            jit_syscall,
             #[cfg(feature = "tracer")]
             trace,
             memory,
@@ -237,10 +241,6 @@ const SYSV64_CLOBBERED: u16 = reg_mask(&[RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R
 
 /// The BPF registers among them.
 const BPF_SYSV64_CLOBBERED: u16 = SYSV64_CLOBBERED & reg_mask(&GPREG_MAP);
-
-/// Where `spill_for_sysv64_call` pushes `RTEMP` and `RMETER`, relative to `rsp` after it.
-const SPILL_PUSHED_RTEMP: i8 = 8;
-const SPILL_PUSHED_RMETER: i8 = 0;
 
 /// Offset of the slot for `reg` in [`EbpfVm::registers`].
 fn register_slot(reg: Reg) -> i32 {
@@ -404,6 +404,12 @@ mod tests {
         code.windows(mov.len()).any(|window| window == mov)
     }
 
+    fn contains_call_through(code: &[u8], pointer: u32) -> bool {
+        // `call [disp32]`, see `jit_static_syscall`.
+        let call = [&[0xff, 0x14, 0x25][..], &pointer.to_le_bytes()].concat();
+        code.windows(call.len()).any(|window| window == call)
+    }
+
     fn template_opcode(op: u8, dst: u8, src: u8) -> TemplateOpcode {
         TemplateOpcode(op as u16 | (dst as u16) << 8 | (src as u16) << 12)
     }
@@ -432,6 +438,7 @@ mod tests {
             (SBPFVersion::V3, supports.syscall),
             (SBPFVersion::V4, supports.syscall),
         ] {
+            let static_syscalls = version.static_syscalls();
             let divide = divide(version);
             let templates = jit_templates(version);
             let template = |opcode: TemplateOpcode| {
@@ -439,7 +446,15 @@ mod tests {
                 &templates.code[opcode.index()][..len]
             };
             assert!(contains_address(template(divide), divide_helper));
-            assert!(contains_address(template(call_imm), call_imm_helper));
+            // The JIT compiler resolves the static syscalls itself.
+            assert_eq!(
+                contains_address(template(call_imm), call_imm_helper),
+                !static_syscalls
+            );
+            assert_eq!(
+                contains_call_through(template(call_imm), supports.jit_syscall),
+                static_syscalls
+            );
 
             // SAFETY: `interpreter_step` points at the start of a step in the interpreter, which
             // is initialized, never mutated and never freed.
@@ -451,6 +466,7 @@ mod tests {
             };
             assert!(contains_address(step(divide), divide_helper));
             assert!(contains_address(step(call_imm), call_imm_helper));
+            assert!(!contains_call_through(step(call_imm), supports.jit_syscall));
         }
     }
 }

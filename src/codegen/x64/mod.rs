@@ -133,8 +133,8 @@ pub(super) mod supporting_code;
 pub(super) use entry::enter;
 use entry::frame_disp;
 pub(super) use insn::{
-    aux_template, bpf_insn, interpreter_dispatch, interpreter_taken_branch, island,
-    jit_taken_branch,
+    aux_template, bpf_insn, interpreter_dispatch, interpreter_static_syscall,
+    interpreter_taken_branch, island, jit_static_syscall, jit_taken_branch,
 };
 use relocation::mem_offset_key;
 pub(super) use relocation::{

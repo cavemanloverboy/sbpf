@@ -125,6 +125,10 @@ impl Generator for JITGenerator<'_> {
         arch::jit_taken_branch(self, next_insn_in_temp);
     }
 
+    fn bpf_static_syscall(&mut self) {
+        arch::jit_static_syscall(self);
+    }
+
     fn meter_checked(&mut self) {
         self.template.layout.checks_meter = true;
     }

@@ -2,6 +2,7 @@
 
 use super::arch::{self, TemplateRelocation, MAX_RELOCATIONS};
 use super::generate::TemplateOpcode;
+use super::syscall_table::SyscallTable;
 use crate::ebpf;
 use crate::elf::Executable;
 use crate::error::EbpfError;
@@ -23,6 +24,10 @@ pub(super) struct Instantiation<'a> {
     pub(super) pc: usize,
     /// The `off` field of the instruction.
     pub(super) off: i16,
+    /// The `imm` field of the instruction.
+    pub(super) imm: u32,
+    /// The syscalls of the loader that the program is compiled for.
+    pub(super) syscalls: &'a SyscallTable,
     /// See [`JitProgram::random_key`].
     pub(super) random_key: u32,
 }
@@ -277,6 +282,10 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
             position: 0,
             pc: 0,
             off: 0,
+            imm: 0,
+            // The compiled program can only be executed along with `executable`, that is, with the
+            // very same table (see `arch::enter`).
+            syscalls: executable.get_loader().syscall_table(),
             random_key,
         };
         self.emit_island(text, &mut at);
@@ -294,6 +303,7 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
             }
             at.pc = pc;
             at.off = (insn >> 16) as i16;
+            at.imm = (insn >> 32) as u32;
             if entry & PADDING_DUE != 0 {
                 if entry & ISLAND_DUE != 0 {
                     self.emit_island(text, &mut at);
@@ -423,6 +433,7 @@ mod tests {
         }
         const OFF: i16 = 0x1234;
         const KEY: u32 = 0x0abc_0000;
+        let syscalls = SyscallTable::new(&[]);
         for &version in SBPFVersion::ALL {
             let templates = jit_templates(version);
             let (load, store_imm, store_reg) = if version.move_memory_instruction_classes() {
@@ -445,6 +456,8 @@ mod tests {
                             position: 0,
                             pc: 0,
                             off,
+                            imm: 0,
+                            syscalls: &syscalls,
                             random_key,
                         };
                         templates.emit(&mut text, &mut at, opcode.index());
