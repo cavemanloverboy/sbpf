@@ -147,6 +147,10 @@ impl Generator for InterpreterGenerator {
         arch::interpreter_static_syscall(self);
     }
 
+    fn bpf_internal_call(&mut self) {
+        arch::interpreter_internal_call(self);
+    }
+
     fn meter_checked(&mut self) {
         // Intentionally empty: every step checks the meter.
     }

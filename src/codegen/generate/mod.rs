@@ -230,6 +230,10 @@ pub(super) trait Generator {
     /// the next instruction in `RTEMP` (from `load_next_insn_addr`).
     fn bpf_static_syscall(&mut self);
 
+    /// Generate the code for `CALL_IMM` of a BPF function at the pc-relative target in the `imm`
+    /// field. `RTEMP` has the address of the next instruction (from `load_next_insn_addr`).
+    fn bpf_internal_call(&mut self);
+
     /// The code generated so far checks the instruction meter.
     fn meter_checked(&mut self);
 

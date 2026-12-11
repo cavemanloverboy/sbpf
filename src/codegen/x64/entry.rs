@@ -79,6 +79,15 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         );
         span.unwrap()
     };
+    // The depth limit counts the frame that the execution starts in.
+    let calls_allowed = max_call_depth.saturating_sub(1) as u64;
+    // The limit on the stack pointer for that number of calls, see `CALL_STACK`. It is an offset
+    // below the frame pointer of `entry_point` here, which turns it into an address: the guest
+    // code starts past the `Frame` and a return address, and from there every level of calls
+    // takes `CALL_STACK`.
+    let guest_stack = (std::mem::size_of::<Frame>() as u64).wrapping_add(8);
+    let inline_call_limit = guest_stack.saturating_add(calls_allowed.saturating_mul(CALL_STACK));
+    let call_depth_limit = inline_call_limit.saturating_add(SUPPORT_STACK);
     let mut frame = Frame {
         stack_check_origin: 0,
         stack_check_neg_switch: 0,
@@ -107,7 +116,8 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         text_section: bpf.as_ptr(),
         text_section_limit: bpf.as_ptr_range().end,
         code,
-        calls_remaining: max_call_depth as u64,
+        inline_call_limit,
+        call_depth_limit,
         stack_frame_bump,
         stack_check: 0,
         stack_host_delta: 0,
@@ -296,8 +306,8 @@ impl FastStackAccess {
 
     /// [`Frame::stack_check`] for the frame pointer `r10`.
     ///
-    /// Keep in sync with `supporting_code::recompute_stack_check`, which is how the generated code
-    /// does this after it has moved `r10`.
+    /// Keep in sync with [`recompute_stack_check`], which is how the generated code does this
+    /// after it has moved `r10`.
     fn check(&self, r10: u64) -> u64 {
         let low = self.origin.wrapping_sub(r10);
         if low as i64 <= self.neg_switch as i64 {
@@ -416,12 +426,6 @@ pub(super) use frame_disp;
 /// `[frame_disp!(DWORD field) + rbp]` depending on the field offset.
 #[repr(C, align(16))]
 pub(super) struct Frame {
-    /// See [`FastStackAccess::origin`].
-    pub(super) stack_check_origin: u64,
-    /// See [`FastStackAccess::neg_switch`].
-    pub(super) stack_check_neg_switch: u64,
-    /// See [`FastStackAccess::k`].
-    pub(super) stack_check_k: u64,
     /// The [`EbpfVm`].
     pub(super) vm: *mut u8,
     /// An inline copy of [`EbpfVm::memory_mapping`].
@@ -441,6 +445,7 @@ pub(super) struct Frame {
     /// How far above `frame_ptr_entry` the deepest call can move `r10`, or
     /// [`FRAME_PTR_UNMANAGED`].
     frame_ptr_span: u64,
+    pub(super) text_section: *const u8,
     /// Length of `text_section` in bytes.
     pub(super) text_section_len: u64,
     /// Translates host addresses within `text_section` to VM addresses.
@@ -448,6 +453,8 @@ pub(super) struct Frame {
     /// For the JIT output: offset in `jit_text_section` of the machine code for each instruction
     /// of `text_section`. Null for the interpreter.
     pub(super) jit_pc_section: *const u32,
+    /// Code being executed. For JIT the generated machine code, for interpreter the steps base.
+    pub(super) code: *const u8,
     /// The [`SyscallTable`](crate::codegen::SyscallTable) of the loader.
     pub(super) syscalls: *const u64,
     /// See [`host::invoke_builtin`]. Unused where the built-in functions are called directly.
@@ -460,26 +467,37 @@ pub(super) struct Frame {
     /// `TemplateRelocationKind::MemOffset`. The fields that those offsets are checked against or
     /// added to (`stack_check`, `stack_host_delta` and `stack_start`) make up for it.
     mem_offset_key: u64,
+    /// An internal call fails with `CallDepthExceeded` unless the stack pointer in the supporting
+    /// code is above this, see [`CALL_STACK`]. This is the same depth as `inline_call_limit`,
+    /// for the stack pointer of the supporting code.
+    pub(super) call_depth_limit: u64,
 
     // The fields from here on are within reach of a byte displacement, which the instruction
-    // templates depend on for their size.
+    // templates depend on for their size. There is no room for more of them (`frame_disp!`
+    // fails to compile when a field gets pushed out of reach).
     /// Where `terminate` jumps to. Set up by [`SupportingCode::entry_point`].
     pub(super) exit: *const u8,
     /// The address of the instruction following the target of the call (or the call just executed)
     /// in anticipation of possible invalid instruction exception.
     pub(super) next_insn: *const u8,
-    pub(super) text_section: *const u8,
     /// The end of `text_section`.
     pub(super) text_section_limit: *const u8,
-    /// Code being executed. For JIT the generated machine code, for interpreter the steps base.
-    pub(super) code: *const u8,
-    /// How many more internal calls there can be before `CallDepthExceeded`.
-    pub(super) calls_remaining: u64,
+    /// The inline internal calls of the JIT leave the call to the supporting code unless the stack
+    /// pointer of the guest code is above this, see [`CALL_STACK`]. That is for the calls beyond
+    /// the depth limit, to fail with `CallDepthExceeded`.
+    pub(super) inline_call_limit: u64,
     /// How much a call moves the frame pointer by.
     pub(super) stack_frame_bump: u64,
+    /// See [`FastStackAccess::origin`].
+    pub(super) stack_check_origin: u64,
+    /// See [`FastStackAccess::neg_switch`].
+    pub(super) stack_check_neg_switch: u64,
+    /// See [`FastStackAccess::k`].
+    pub(super) stack_check_k: u64,
     /// An access of up to 8 bytes at `r10 + off` is done directly at
     /// `stack_host_delta + r10 + off` if `off - stack_check` is below `2^63`, with `off`
-    /// including `mem_offset_key`. Follows `r10`, see [`FastStackAccess`].
+    /// including `mem_offset_key`. Follows `r10`, see [`FastStackAccess`] and
+    /// [`recompute_stack_check`].
     pub(super) stack_check: u64,
     /// See [`FastStackAccess::host_delta`].
     pub(super) stack_host_delta: u64,
@@ -503,6 +521,65 @@ pub(super) struct Frame {
     pub(super) heap_host_delta: u64,
 }
 
+// `entry_point` copies the frame in 8 byte words, and the byte displacements of `frame_disp!`
+// reach the last 128 bytes of it, all of which are taken.
+const _: () = assert!(
+    std::mem::size_of::<Frame>().is_multiple_of(16)
+        && std::mem::offset_of!(Frame, exit).wrapping_add(128) == std::mem::size_of::<Frame>()
+        && std::mem::offset_of!(Frame, heap_host_delta).wrapping_add(8)
+            == std::mem::size_of::<Frame>()
+);
+
+/// THE per-call bookkeeping of the fast stack accesses: set [`Frame::stack_check`] for the frame
+/// pointer in `r10`.
+///
+/// This is the only code that the generated code has for it. Everything that moves `r10` on
+/// behalf of the program runs it right after: an internal call once it has set up the frame
+/// pointer of the callee and again once it has restored that of the caller, both in
+/// `SupportingCode::internal_call` and in the inline internal calls of the JIT (`insn::
+/// enter_stack_frame` and `insn::leave_stack_frame`). Nothing is saved across a call and nothing
+/// is adjusted incrementally, so the result only depends on `r10` and on the description of the
+/// stack region in the frame, which `Frame::cache_memory` may replace at any call depth in the
+/// middle of an execution (it computes `stack_check` for the current `r10` itself, with
+/// [`FastStackAccess::check`], which this must be kept in sync with).
+///
+/// `$out` is the supporting code or a `Generator`. Clobbers the register `$scratch` and the
+/// flags.
+macro_rules! recompute_stack_check {
+    ($out:expr, $scratch:expr) => {{
+        let low_mode = $out.new_dynamic_label();
+        let scratch: u8 = $scratch;
+        x64asm!($out
+            ; mov Rq(scratch), [BYTE frame_disp!(stack_check_origin) + rbp]
+            ; sub Rq(scratch), R10
+            ; cmp Rq(scratch), [BYTE frame_disp!(stack_check_neg_switch) + rbp]
+            ; jg BYTE =>low_mode
+            ; sub Rq(scratch), [BYTE frame_disp!(stack_check_k) + rbp]
+            ; =>low_mode
+            ; mov [BYTE frame_disp!(stack_check) + rbp], Rq(scratch)
+        );
+    }};
+}
+pub(super) use recompute_stack_check;
+
+/// How much of the host stack every level of internal calls takes, between the guest code of the
+/// caller and that of the callee.
+///
+/// The depth of the calls is not counted. As every way of calling a BPF function takes exactly
+/// this much stack, the stack pointer tells the depth instead, and the limits on the depth are
+/// addresses to compare it to: [`Frame::inline_call_limit`] and [`Frame::call_depth_limit`].
+///
+/// That is 10 slots: `RINSN` and the return address of `invoke_support`, then the 7 slots and
+/// the return address of `SupportingCode::internal_call`; or the 9 slots and the return address
+/// of `jit_internal_call`. None of them holds anything about the fast stack accesses, see
+/// [`recompute_stack_check`].
+pub(super) const CALL_STACK: u64 = 80;
+
+/// How much of the host stack `invoke_support` takes: `RINSN` and the return address. The stack
+/// pointer that the supporting code compares to [`Frame::call_depth_limit`] is this much below
+/// the one of the guest code.
+const SUPPORT_STACK: u64 = 16;
+
 /// The guest-side part of starting the execution of the guest code.
 ///
 /// The supporting function generated here (see [`SupportingCode`]) is called by [`enter`].
@@ -524,6 +601,16 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
         ; mov [BYTE frame_disp!(exit) + rbp], rdi
+        // The limits of the calls are offsets below `rbp` up to here, see `enter`. One that is out
+        // of the address space is no limit at all. `rep movsq` left zero in `rcx`.
+        ; mov rdi, rbp
+        ; sub rdi, [BYTE frame_disp!(inline_call_limit) + rbp]
+        ; cmovb rdi, rcx
+        ; mov [BYTE frame_disp!(inline_call_limit) + rbp], rdi
+        ; mov rdi, rbp
+        ; sub rdi, [DWORD frame_disp!(DWORD call_depth_limit) + rbp]
+        ; cmovb rdi, rcx
+        ; mov [DWORD frame_disp!(DWORD call_depth_limit) + rbp], rdi
         ; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]
         ;; for reg in Reg::ALL { load_bpf_register(out, reg) }
         // Faster to pop+call than call a stack slot.

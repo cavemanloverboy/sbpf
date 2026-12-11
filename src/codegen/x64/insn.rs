@@ -524,7 +524,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             out.meter_checked();
             match (version.static_syscalls(), src.0) {
                 (false, _) => invoke_support(out, SupportingCode::get().v0v1v2_call_imm),
-                (true, 1) => invoke_support(out, SupportingCode::get().call_imm),
+                (true, 1) => out.bpf_internal_call(),
                 (true, 0) => out.bpf_static_syscall(),
                 (true, _) => x64asm!(out; jmp ->sig_invalid_insn),
             }
@@ -638,6 +638,9 @@ pub(in crate::codegen) fn aux_template<G: Generator + ?Sized>(out: &mut G, templ
             load_next_insn_addr(out);
             bpf_validate_meter(out);
         }
+        AuxTemplate::InternalCallReturn => {
+            unreachable!("generated ahead of the others by `jit_internal_call_return`")
+        }
     }
 }
 
@@ -711,6 +714,139 @@ pub(in crate::codegen) fn interpreter_taken_branch<G: Generator + ?Sized>(
 ) {
     adjust_meter_for_taken_branch(out, next_insn_in_temp);
     x64asm!(out; lea RINSN, [ RINSN + RTEMP*8 ]);
+}
+
+/// [`Generator::bpf_internal_call`] for interpreter steps.
+pub(in crate::codegen) fn interpreter_internal_call<G: Generator + ?Sized>(out: &mut G) {
+    invoke_support(out, SupportingCode::get().call_imm);
+}
+
+/// [`Generator::bpf_internal_call`] for JIT templates: the head of an inline internal call.
+///
+/// The JIT knows the target of the call when it instantiates the template, so the callee is
+/// called directly, saving the supporting code looking it up and the extra level of host calls.
+/// The code that [`jit_internal_call_return`] generates always follows the head (see
+/// `TemplateRelocationKind::CallTarget`), which is where the callee returns to. `outlined_call`
+/// is what that returned.
+///
+/// The head only handles the common case itself. Everything else is left to the supporting code,
+/// which the return path calls like the interpreter does, with the state (including `RTEMP`) as
+/// it was at the start of the instruction:
+///
+/// * the calls from the depths past `Frame::inline_call_limit`;
+/// * the calls of anything but an instruction of the program, which the JIT makes the jump below
+///   unconditional for (see `TemplateRelocationKind::CallGuard`).
+///
+/// The instruction meter is checked first either way.
+pub(in crate::codegen) fn jit_internal_call<G: Generator + ?Sized>(
+    out: &mut G,
+    outlined_call: usize,
+) {
+    let end = out.new_dynamic_label();
+    let outlined_call = isize::try_from(outlined_call).unwrap();
+    bpf_validate_meter(out);
+    x64asm!(out
+        // The stack pointer tells the depth of the calls, see `entry::CALL_STACK`.
+        ; cmp rsp, [BYTE frame_disp!(inline_call_limit) + rbp]
+        ; jbe BYTE =>(end) + outlined_call
+        ;; out.template_reloc(TemplateRelocationKind::CallGuard, 0, 2, 0, RELATIVE_BYTE)
+    );
+    x64asm!(out
+        // `EXIT` clobbers `RINSN`.
+        ; push RINSN
+        // For converting the meter back once the callee returns. Pushed twice for the call to take
+        // `entry::CALL_STACK` of stack, which also keeps the stack aligned for the callee.
+        ; push RTEMP
+        ; push RTEMP
+        // Meter adjustments mirror the logic of the taken branch instruction.
+        ; movsxd RTEMP, DWORD [RTEMP - 4]
+        ; lea RMETER, [RMETER + RTEMP * 8]
+        ; push R6
+        ; push R7
+        ; push R8
+        ; push R9
+        ;; enter_stack_frame(out)
+        // Must come last: the return path is appended right after it.
+        ; call ->call_target
+        ; =>end
+    );
+}
+
+/// Generate the code that follows the head of an inline internal call, see
+/// [`jit_internal_call`].
+///
+/// Returns the offset in it where the head continues to leave the call to the supporting code.
+pub(in crate::codegen) fn jit_internal_call_return<G: Generator + ?Sized>(out: &mut G) -> usize {
+    let start = out.offset();
+    let done = out.new_dynamic_label();
+    // The callee returns here, with the stack as it was right before the call.
+    debug_assert_bpf_call_stack_alignment(out);
+    x64asm!(out
+        ;; leave_stack_frame(out)
+        ; pop R9
+        ; pop R8
+        ; pop R7
+        ; pop R6
+        ; pop RTEMP
+        ; pop RTEMP
+        // `EXIT` left the remaining budget in `RMETER`, convert back to the instruction limit.
+        ; add RMETER, RTEMP
+        ; pop RINSN
+        ; jmp BYTE =>done
+    );
+    let outlined_call = out.offset().checked_sub(start).unwrap();
+    x64asm!(out
+        ;; invoke_support(out, SupportingCode::get().call_imm)
+        ; =>done
+    );
+    outlined_call
+}
+
+/// Save the frame pointer of the caller of an inline internal call and set up that of the callee.
+///
+/// This and [`leave_stack_frame`] are everything that an inline internal call does about the
+/// stack frames; the supporting code has its equivalent in `SupportingCode::internal_call`. The
+/// state of the fast stack accesses follows the frame pointer the same way in all of them, see
+/// `entry::recompute_stack_check`, whichever mode of `entry::FastStackAccess` the call moves the
+/// frame pointer into.
+///
+/// Pushes two slots (see `entry::CALL_STACK`) and clobbers `RTEMP`.
+fn enter_stack_frame<G: Generator + ?Sized>(out: &mut G) {
+    x64asm!(out
+        // Depending on sBPF version, `r10` can be managed by the runtime or by the guest code.
+        ; push R10
+        // The slot that `SupportingCode::internal_call` has for its scratch register. Nothing
+        // reads it.
+        ; push R10
+        ; add R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
+        ;; entry::recompute_stack_check!(out, RTEMP)
+    );
+}
+
+/// Undo [`enter_stack_frame`] once the callee has returned. Clobbers `RTEMP`.
+fn leave_stack_frame<G: Generator + ?Sized>(out: &mut G) {
+    x64asm!(out
+        ; pop RTEMP
+        ; pop R10
+        ;; entry::recompute_stack_check!(out, RTEMP)
+    );
+}
+
+/// Trap if the stack is not aligned for an internal call of BPF code.
+fn debug_assert_bpf_call_stack_alignment<G: Generator + ?Sized>(out: &mut G) {
+    if !crate::codegen::debug::options().stack_checks {
+        return;
+    }
+    let (aligned, misaligned) = (out.new_dynamic_label(), out.new_dynamic_label());
+    x64asm!(out
+        ; test esp, 7
+        ; jnz BYTE =>misaligned
+        ; bt esp, 3
+        ; jc BYTE =>aligned
+        ; =>misaligned
+        ; int3
+        ; =>aligned
+    );
 }
 
 /// Move the limit in `RMETER` by the offset of the branch being taken.

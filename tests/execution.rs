@@ -6081,3 +6081,546 @@ fn test_fast_stack_store_at_max_depth() {
         }
     }
 }
+
+// Internal calls and exits, compared between all the execution modes.
+
+/// What every execution mode has to agree on.
+#[derive(Clone, Debug, PartialEq)]
+struct ModeOutcome {
+    result: String,
+    instruction_count: u64,
+    final_pc: u64,
+}
+
+/// Execute `executable` with a budget of `budget` instructions with the interpreter, the parrot
+/// JIT and the parrot interpreter (and the other JIT, where the program passes verification),
+/// asserting that they all agree with the interpreter. Returns the outcome.
+fn run_in_every_mode(executable: &Executable<TestContextObject>, budget: u64) -> ModeOutcome {
+    use solana_sbpf::{test_utils::run_program, vm::ExecutionMode};
+    let verified = executable.verify::<RequisiteVerifier>().is_ok();
+    let mut outcomes = Vec::new();
+    for name in ["interpreter", "jit", "parrot jit", "parrot interpreter"] {
+        let mut mode = match name {
+            "interpreter" => ExecutionMode::Interpreted,
+            "jit" if !verified => continue,
+            "jit" => {
+                executable.jit_compile().unwrap();
+                ExecutionMode::Jit
+            }
+            "parrot jit" => {
+                executable.parrot_compile().unwrap();
+                ExecutionMode::Jit
+            }
+            _ => ExecutionMode::ParrotInterpreted,
+        };
+        let mut context_object = TestContextObject::new(budget);
+        let outcome = run_program(executable, &mut context_object, vec![], None, &mut mode);
+        outcomes.push((
+            name,
+            ModeOutcome {
+                result: format!("{:?}", outcome.result),
+                instruction_count: outcome.instruction_count,
+                final_pc: outcome.final_pc,
+            },
+            outcome.register_trace,
+        ));
+    }
+    let (_, expected, expected_trace) = &outcomes[0];
+    for (name, outcome, trace) in &outcomes[1..] {
+        assert_eq!(
+            outcome, expected,
+            "{name} diverged with a budget of {budget}"
+        );
+        assert!(
+            compare_register_trace(expected_trace, trace),
+            "register trace of {} diverged with a budget of {}",
+            name,
+            budget
+        );
+    }
+    expected.clone()
+}
+
+/// [`run_in_every_mode`] with every budget up to the one that the program completes with.
+///
+/// Returns the outcome of the complete execution, and asserts that all the shorter ones run out
+/// of budget.
+fn run_with_every_budget(executable: &Executable<TestContextObject>) -> ModeOutcome {
+    let complete = run_in_every_mode(executable, 1 << 20);
+    let exceeded = format!(
+        "{:?}",
+        ProgramResult::Err(EbpfError::ExceededMaxInstructions)
+    );
+    assert_ne!(complete.result, exceeded);
+    for budget in 0..complete.instruction_count {
+        let outcome = run_in_every_mode(executable, budget);
+        assert_eq!(outcome.result, exceeded, "with a budget of {budget}");
+        assert_eq!(outcome.instruction_count, budget);
+    }
+    for budget in [complete.instruction_count, complete.instruction_count + 1] {
+        assert_eq!(run_in_every_mode(executable, budget), complete);
+    }
+    complete
+}
+
+/// The configurations to test the calls of `sbpf_version` with: the default one, and one where
+/// the JITs pad every instruction they can.
+fn call_test_configs(sbpf_version: SBPFVersion, max_call_depth: usize) -> [Config; 2] {
+    let config = Config {
+        enabled_sbpf_versions: sbpf_version..=sbpf_version,
+        max_call_depth,
+        ..Config::default()
+    };
+    let padded = Config {
+        noop_instruction_rate: 1,
+        instruction_meter_checkpoint_distance: 1,
+        ..config.clone()
+    };
+    [config, padded]
+}
+
+fn err(error: EbpfError) -> String {
+    format!("{:?}", ProgramResult::Err(error))
+}
+
+fn ok(value: u64) -> String {
+    format!("{:?}", ProgramResult::Ok(value))
+}
+
+/// Descends through `nested` levels of calls of `function_foo`, twice over, counting the calls in
+/// `r0`. `call` is what `function_foo` calls itself with.
+fn descend_twice(nested: usize, call: &str) -> String {
+    format!(
+        "
+        mov64 r8, 0x1
+        lsh64 r8, 0x20
+        or64 r8, 0x58
+        mov64 r0, 0
+        mov64 r6, {nested}
+        jeq r6, 0, +1
+        call function_foo
+        mov64 r6, {nested}
+        jeq r6, 0, +1
+        call function_foo
+        exit
+        function_foo:
+        add64 r0, 1
+        add64 r6, -1
+        jeq r6, 0, last
+        {call}
+        last:
+        exit"
+    )
+}
+
+#[test]
+fn test_call_depth_limit_is_exact() {
+    // The ways for `function_foo` of `descend_twice` to call itself, and the offset of the pc of
+    // the first of the calls from `function_foo` when all of them are the same instruction.
+    let calls = [
+        ("call function_foo", Some(3)),
+        ("callx r8", Some(3)),
+        // Alternating between the two kinds of calls.
+        (
+            "mov64 r7, r6
+            and64 r7, 1
+            jeq r7, 0, +2
+            call function_foo
+            exit
+            callx r8",
+            None,
+        ),
+        // Every fourth call is the other kind.
+        (
+            "mov64 r7, r6
+            and64 r7, 3
+            jeq r7, 0, +2
+            callx r8
+            exit
+            call function_foo",
+            None,
+        ),
+    ];
+    let default_depth = Config::default().max_call_depth;
+    for &sbpf_version in SBPFVersion::ALL {
+        for max_call_depth in [1, 2, 3, 9, 17, default_depth] {
+            for config in call_test_configs(sbpf_version, max_call_depth) {
+                let loader = Arc::new(BuiltinProgram::new_loader(config));
+                for (call, call_pc) in calls {
+                    // As deep as the limit lets the calls go.
+                    let nested = max_call_depth - 1;
+                    let executable =
+                        assemble(&descend_twice(nested, call), loader.clone()).unwrap();
+                    let outcome = run_in_every_mode(&executable, 1 << 20);
+                    assert_eq!(outcome.result, ok(2 * nested as u64));
+                    // And one level past it.
+                    let nested = max_call_depth;
+                    let executable =
+                        assemble(&descend_twice(nested, call), loader.clone()).unwrap();
+                    let outcome = run_in_every_mode(&executable, 1 << 20);
+                    assert_eq!(outcome.result, err(EbpfError::CallDepthExceeded));
+                    if max_call_depth == 1 {
+                        assert_eq!(outcome.final_pc, 6);
+                    } else if let Some(call_pc) = call_pc {
+                        assert_eq!(outcome.final_pc, 11 + call_pc);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_call_and_exit_with_every_budget() {
+    // The budget runs out at every instruction in turn, among them the calls, the first
+    // instructions of the callees, and the exits.
+    for &sbpf_version in SBPFVersion::ALL {
+        for config in call_test_configs(sbpf_version, 3) {
+            let mut loader = BuiltinProgram::new_loader(config);
+            test_syscall_asm!(register, loader, "bpf_gather_bytes" => test_syscalls::SyscallGatherBytes);
+            let loader = Arc::new(loader);
+            for (source, expected) in [
+                // Exit at depth 0.
+                ("exit", 0),
+                (
+                    "
+                    mov64 r0, 5
+                    exit",
+                    5,
+                ),
+                // A leaf function.
+                (
+                    "
+                    mov64 r0, 1
+                    call function_foo
+                    add64 r0, 2
+                    exit
+                    function_foo:
+                    add64 r0, 4
+                    exit",
+                    7,
+                ),
+                // Two calls in a row, the callee being nothing but an exit.
+                (
+                    "
+                    mov64 r0, 3
+                    call function_foo
+                    call function_foo
+                    exit
+                    function_foo:
+                    exit",
+                    3,
+                ),
+                // Nested calls of both kinds.
+                (
+                    "
+                    mov64 r8, 0x1
+                    lsh64 r8, 0x20
+                    or64 r8, 0x58
+                    mov64 r0, 1
+                    call function_foo
+                    add64 r0, 2
+                    exit
+                    function_foo:
+                    add64 r0, 4
+                    callx r8
+                    add64 r0, 8
+                    exit
+                    function_bar:
+                    add64 r0, 16
+                    exit",
+                    31,
+                ),
+                // A syscall in a nested callee.
+                (
+                    "
+                    mov64 r6, 0x100
+                    call function_foo
+                    add64 r0, r6
+                    exit
+                    function_foo:
+                    mov64 r7, 0x200
+                    call function_bar
+                    add64 r0, r7
+                    exit
+                    function_bar:
+                    mov64 r1, 0
+                    mov64 r2, 0
+                    mov64 r3, 0
+                    mov64 r4, 0
+                    mov64 r5, 1
+                    syscall bpf_gather_bytes
+                    exit",
+                    0x301,
+                ),
+            ] {
+                let executable = assemble(source, loader.clone()).unwrap();
+                let outcome = run_with_every_budget(&executable);
+                assert_eq!(outcome.result, ok(expected), "{sbpf_version:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_call_preserves_registers_and_stack_frames() {
+    for &sbpf_version in SBPFVersion::ALL {
+        // The versions with dynamic stack frames have the functions move `r10` themselves, and
+        // have the caller get its own back when the callee exits.
+        let (prologue, slot) = if sbpf_version.manual_stack_frame_bump() {
+            ("add64 r10, -64", "r10+8")
+        } else {
+            ("", "r10-8")
+        };
+        for config in call_test_configs(sbpf_version, 3) {
+            let loader = Arc::new(BuiltinProgram::new_loader(config));
+            for call in ["call function_bar", "callx r1"] {
+                let source = format!(
+                    "
+                    {prologue}
+                    mov64 r6, 0x6
+                    mov64 r7, 0x70
+                    mov64 r8, 0x800
+                    mov64 r9, 0x9000
+                    mov64 r1, 0xa0000
+                    stxdw [{slot}], r1
+                    call function_foo
+                    ldxdw r1, [{slot}]
+                    add64 r0, r1
+                    add64 r0, r6
+                    add64 r0, r7
+                    add64 r0, r8
+                    add64 r0, r9
+                    exit
+                    function_foo:
+                    {prologue}
+                    mov64 r6, 0x1
+                    mov64 r7, 0x1
+                    mov64 r8, 0x1
+                    mov64 r9, 0x1
+                    mov64 r1, 0x1
+                    stxdw [{slot}], r1
+                    mov64 r1, 0x1
+                    lsh64 r1, 0x20
+                    or64 r1, function_bar_address
+                    {call}
+                    ldxdw r1, [{slot}]
+                    add64 r0, r1
+                    add64 r0, r6
+                    add64 r0, r7
+                    add64 r0, r8
+                    add64 r0, r9
+                    lsh64 r0, 24
+                    exit
+                    function_bar:
+                    {prologue}
+                    mov64 r6, 0x2
+                    mov64 r7, 0x2
+                    mov64 r8, 0x2
+                    mov64 r9, 0x2
+                    mov64 r0, 0x2
+                    stxdw [{slot}], r0
+                    mov64 r0, 0
+                    exit"
+                );
+                let prologue_len = prologue.lines().count() as u64;
+                let function_bar_pc = 31 + 2 * prologue_len;
+                let source =
+                    source.replace("function_bar_address", &(8 * function_bar_pc).to_string());
+                let executable = assemble(&source, loader.clone()).unwrap();
+                let outcome = run_with_every_budget(&executable);
+                assert_eq!(outcome.result, ok(0x5000000 + 0xa9876), "{sbpf_version:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_err_in_nested_callee() {
+    for &sbpf_version in SBPFVersion::ALL {
+        for config in call_test_configs(sbpf_version, 3) {
+            let mut loader = BuiltinProgram::new_loader(config);
+            test_syscall_asm!(register, loader, "bpf_syscall_string" => test_syscalls::SyscallString);
+            let loader = Arc::new(loader);
+            for (fault, pc) in [
+                // A memory access that faults.
+                ("ldxb r0, [r1+3]", 8),
+                // A syscall that fails.
+                ("syscall bpf_syscall_string", 8),
+                // A call past the depth limit.
+                ("call function_bar", 8),
+            ] {
+                let source = format!(
+                    "
+                    mov64 r6, 1
+                    call function_foo
+                    exit
+                    function_foo:
+                    mov64 r7, 2
+                    call function_bar
+                    exit
+                    function_bar:
+                    mov64 r1, 0x7fffffff
+                    mov64 r2, 1
+                    {fault}
+                    exit"
+                );
+                let executable = assemble(&source, loader.clone()).unwrap();
+                let outcome = run_with_every_budget(&executable);
+                assert!(
+                    outcome.result.starts_with("Err("),
+                    "{:?} {} {}",
+                    sbpf_version,
+                    fault,
+                    outcome.result
+                );
+                assert_eq!(outcome.final_pc, pc, "{sbpf_version:?} {fault}");
+                assert_eq!(outcome.instruction_count, 7, "{sbpf_version:?} {fault}");
+            }
+        }
+    }
+}
+
+/// `call` of the BPF function `imm` instructions from the next one.
+fn call_imm_insn(imm: i32) -> [u8; 8] {
+    let mut insn = [0x85, 0x10, 0, 0, 0, 0, 0, 0];
+    LittleEndian::write_i32(&mut insn[4..], imm);
+    insn
+}
+
+#[test]
+fn test_call_imm_static_targets() {
+    const EXIT: [u8; 8] = [0x95, 0, 0, 0, 0, 0, 0, 0];
+    const MOV_R0_1: [u8; 8] = [0xb7, 0x00, 0, 0, 1, 0, 0, 0];
+    const ADD_R0_2: [u8; 8] = [0x07, 0x00, 0, 0, 2, 0, 0, 0];
+    // `lddw r0, 0x400000008`, the second half is the more significant half of the immediate.
+    const LDDW: [[u8; 8]; 2] = [[0x18, 0x00, 0, 0, 8, 0, 0, 0], [0, 0, 0, 0, 4, 0, 0, 0]];
+    // `jne r1, r1, +0`, never taken.
+    const JNE_R1_R1: [u8; 8] = [0x5d, 0x11, 0, 0, 0, 0, 0, 0];
+    const JA_2: [u8; 8] = [0x05, 0x00, 2, 0, 0, 0, 0, 0];
+    let unsupported = err(EbpfError::UnsupportedInstruction);
+    let too_deep = err(EbpfError::CallDepthExceeded);
+    for &sbpf_version in SBPFVersion::ALL.iter().filter(|v| v.static_syscalls()) {
+        for max_call_depth in [1, 2, Config::default().max_call_depth] {
+            for config in call_test_configs(sbpf_version, max_call_depth) {
+                let loader = Arc::new(BuiltinProgram::new_loader(config));
+                let run = |program: &[[u8; 8]]| {
+                    let executable = Executable::<TestContextObject>::from_text_bytes(
+                        &program.concat(),
+                        loader.clone(),
+                        sbpf_version,
+                        FunctionRegistry::default(),
+                    )
+                    .unwrap();
+                    run_with_every_budget(&executable)
+                };
+                // Targets outside of the text section fail at the call, which takes precedence
+                // over the depth limit.
+                for imm in [1, 2, 0x1000_0000, i32::MAX, -4, -5, -0x1000_0000, i32::MIN] {
+                    let outcome = run(&[MOV_R0_1, call_imm_insn(imm), EXIT]);
+                    assert_eq!(outcome.result, unsupported, "{imm}");
+                    assert_eq!(
+                        (outcome.final_pc, outcome.instruction_count),
+                        (1, 2),
+                        "{imm}"
+                    );
+                }
+                // The first and the last instructions are valid targets.
+                let depth_limited = |outcome: ModeOutcome, expected: u64, pc: u64, count: u64| {
+                    if max_call_depth == 1 {
+                        assert_eq!(outcome.result, too_deep);
+                        assert_eq!((outcome.final_pc, outcome.instruction_count), (pc, count));
+                    } else {
+                        assert_eq!(outcome.result, ok(expected));
+                    }
+                };
+                let outcome = run(&[MOV_R0_1, call_imm_insn(0), EXIT]);
+                depth_limited(outcome, 1, 1, 2);
+                let outcome = run(&[JA_2, ADD_R0_2, EXIT, call_imm_insn(-3), EXIT]);
+                depth_limited(outcome, 2, 3, 2);
+                let outcome = run(&[JA_2, ADD_R0_2, EXIT, MOV_R0_1, call_imm_insn(-5), EXIT]);
+                assert_eq!(outcome.result, too_deep);
+                // The second half of an `lddw` is a target within the text section, so the depth
+                // limit takes precedence, and then it fails as the instruction of the callee.
+                for (program, call_pc, target_pc) in [
+                    // Ahead of the call.
+                    (&[call_imm_insn(2), EXIT, LDDW[0], LDDW[1], EXIT][..], 0, 3),
+                    // Behind the call.
+                    (&[JA_2, LDDW[0], LDDW[1], call_imm_insn(-2), EXIT][..], 3, 2),
+                ] {
+                    let outcome = run(program);
+                    let count = if call_pc == 0 { 1 } else { 2 };
+                    if max_call_depth == 1 {
+                        assert_eq!(outcome.result, too_deep);
+                        assert_eq!(
+                            (outcome.final_pc, outcome.instruction_count),
+                            (call_pc, count)
+                        );
+                    } else {
+                        assert_eq!(outcome.result, unsupported);
+                        assert_eq!(
+                            (outcome.final_pc, outcome.instruction_count),
+                            (target_pc, count + 1)
+                        );
+                    }
+                }
+                // The instructions around an `lddw` are valid targets, as is one following an
+                // instruction that the JIT generates no code for.
+                let outcome = run(&[call_imm_insn(3), EXIT, LDDW[0], LDDW[1], ADD_R0_2, EXIT]);
+                depth_limited(outcome, 2, 0, 1);
+                let outcome = run(&[call_imm_insn(1), EXIT, LDDW[0], LDDW[1], ADD_R0_2, EXIT]);
+                depth_limited(outcome, 0x400000008 + 2, 0, 1);
+                let outcome = run(&[JA_2, LDDW[0], LDDW[1], call_imm_insn(-3), EXIT]);
+                assert_eq!(outcome.result, too_deep);
+                let outcome = run(&[call_imm_insn(2), EXIT, JNE_R1_R1, ADD_R0_2, EXIT]);
+                depth_limited(outcome, 2, 0, 1);
+                let outcome = run(&[call_imm_insn(1), EXIT, JNE_R1_R1, ADD_R0_2, EXIT]);
+                depth_limited(outcome, 2, 0, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_access_at_every_depth() {
+    // The fast stack accesses change how they check the bounds at some depth of calls, which the
+    // accesses at the far ends of the reach of `r10` in every frame tell apart.
+    for config in fast_stack_configs() {
+        let loader = Arc::new(BuiltinProgram::new_loader(config.clone()));
+        for nested in 0..config.max_call_depth {
+            for call in ["call function_foo", "callx r8"] {
+                for access in [
+                    "ldxb r0, [r10+0x7fff]",
+                    "ldxdw r0, [r10+0x7ff8]",
+                    "ldxdw r0, [r10+0x7000]",
+                    "stxb [r10+0x7fff], r6",
+                    "stxdw [r10+0x7ff8], r6",
+                    "ldxb r0, [r10-0x8000]",
+                    "stxdw [r10-0x8000], r6",
+                ] {
+                    let source = format!(
+                        "
+                        mov64 r8, 0x1
+                        lsh64 r8, 0x20
+                        or64 r8, 0x40
+                        mov64 r0, 0
+                        mov64 r6, {nested}
+                        jeq r6, 0, last
+                        call function_foo
+                        exit
+                        function_foo:
+                        add64 r6, -1
+                        jeq r6, 0, last
+                        {call}
+                        exit
+                        last:
+                        {access}
+                        exit"
+                    );
+                    let executable = assemble(&source, loader.clone()).unwrap();
+                    run_in_every_mode(&executable, 1 << 20);
+                }
+            }
+        }
+    }
+}

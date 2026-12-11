@@ -20,13 +20,13 @@ impl SupportingCode {
             std::array::from_fn(|_| out.new_dynamic_label());
         let insn_mask = (ebpf::INSN_SIZE as i8).checked_neg().unwrap();
         x64asm!(out
-            ; sub QWORD [BYTE frame_disp!(calls_remaining) + rbp], 1
-            // `jbe` rather than `jz`, to also catch `calls_remaining` having been 0.
+            // The stack pointer tells the depth of the calls, see `entry::CALL_STACK`.
+            ; cmp rsp, [DWORD frame_disp!(DWORD call_depth_limit) + rbp]
             ; jbe =>too_deep
         );
         if callee == Callee::AbsoluteAddress {
             x64asm!(out
-                ; sub rax, [BYTE frame_disp!(text_section) + rbp]
+                ; sub rax, [DWORD frame_disp!(DWORD text_section) + rbp]
                 ; cmp rax, [DWORD frame_disp!(DWORD text_section_len) + rbp]
                 ; jae =>outside
                 ; and rax, BYTE insn_mask
@@ -36,7 +36,7 @@ impl SupportingCode {
             // For converting the meter back once the callee returns.
             ; push RTEMP
             ; mov RTEMP, rax
-            ; add rax, [BYTE frame_disp!(text_section) + rbp]
+            ; add rax, [DWORD frame_disp!(DWORD text_section) + rbp]
             // Meter adjustments mirror the logic of the taken branch instruction.
             ; add RMETER, rax
             ; sub RMETER, [rsp]
@@ -46,7 +46,7 @@ impl SupportingCode {
             ; shr RTEMP, 1
             ; add RTEMP, [DWORD frame_disp!(DWORD jit_pc_section) + rbp]
             ; mov WTEMP, [RTEMP]
-            ; add RTEMP, [BYTE frame_disp!(code) + rbp]
+            ; add RTEMP, [DWORD frame_disp!(DWORD code) + rbp]
             ; add rax, BYTE ebpf::INSN_SIZE as i8
             ; mov [BYTE frame_disp!(next_insn) + rbp], rax
             ; mov RINSN, [rsp + 16]
@@ -55,7 +55,7 @@ impl SupportingCode {
             ; =>interpreted
             ; movzx RTEMP, WORD [rax]
             ; shl RTEMP, InterpreterGenerator::STEP_SIZE_LOG2 as i8
-            ; add RTEMP, [BYTE frame_disp!(code) + rbp]
+            ; add RTEMP, [DWORD frame_disp!(DWORD code) + rbp]
             ; add RINSN, BYTE ebpf::INSN_SIZE as i8
 
             ; =>resolved
@@ -67,19 +67,23 @@ impl SupportingCode {
             // This code currently handles both variants at the same time, but could be split out
             // into separate implementations as a minor optimization.
             ; push R10
-            // The slot keeps the stack aligned, and `rax` makes room for a scratch register.
+            // The slot keeps the stack aligned and completes the `entry::CALL_STACK` that every
+            // level of calls takes, and `rax` makes room for a scratch register.
             ; push rax
             ; add R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
-            // `stack_check` follows `r10`, see `entry::FastStackAccess`. It is recomputed rather
-            // than saved across the call, as the memory mapping may change during the call.
-            ;; recompute_stack_check(out, RAX)
+            // PER-CALL STACK BOOKKEEPING, entering the callee: `stack_check` follows `r10`. It
+            // is recomputed rather than saved across the call, as the memory mapping may change
+            // during the call. The inline internal calls of the JIT do the same in
+            // `insn::enter_stack_frame` and `insn::leave_stack_frame`.
+            ;; entry::recompute_stack_check!(out, RAX)
             ; mov rax, [rsp]
 
             ;; debug_assert_bpf_call_stack_alignment(out)
             ; call RTEMP
             ; pop RTEMP
             ; pop R10
-            ;; recompute_stack_check(out, RTEMP)
+            // PER-CALL STACK BOOKKEEPING, back in the caller.
+            ;; entry::recompute_stack_check!(out, RTEMP)
             ; pop R9
             ; pop R8
             ; pop R7
@@ -88,7 +92,6 @@ impl SupportingCode {
             // `EXIT` left the remaining budget in `RMETER`, convert back to the instruction
             // limit.
             ; add RMETER, RTEMP
-            ; add QWORD [BYTE frame_disp!(calls_remaining) + rbp], 1
             ; ret
 
             ; =>outside
@@ -106,7 +109,7 @@ impl SupportingCode {
         x64asm!(out
             ; movsxd rax, DWORD [RTEMP - 4]
             ; lea rax, [RTEMP + rax * 8]
-            ; sub rax, [BYTE frame_disp!(text_section) + rbp]
+            ; sub rax, [DWORD frame_disp!(DWORD text_section) + rbp]
             ; cmp rax, [DWORD frame_disp!(DWORD text_section_len) + rbp]
             ; jae =>invalid
             ;; Self::internal_call(out, Callee::CheckedOffset)
@@ -181,7 +184,7 @@ impl SupportingCode {
             ;; reload_after_sysv64_call(out)
             ; jne =>unsupported
             ; shl rax, 3
-            ; add rax, [BYTE frame_disp!(text_section) + rbp]
+            ; add rax, [DWORD frame_disp!(DWORD text_section) + rbp]
             ;; Self::internal_call(out, Callee::AbsoluteAddress)
 
             ; =>unsupported

@@ -162,23 +162,6 @@ impl SupportingCode {
     }
 }
 
-/// Set [`entry::Frame::stack_check`] for the frame pointer in `r10`, which the generated code
-/// must do whenever it moves `r10`.
-///
-/// Clobbers `scratch`. Keep in sync with `FastStackAccess::check`.
-fn recompute_stack_check(out: &mut Asm, scratch: u8) {
-    let low_mode = out.new_dynamic_label();
-    x64asm!(out
-        ; mov Rq(scratch), [DWORD frame_disp!(DWORD stack_check_origin) + rbp]
-        ; sub Rq(scratch), R10
-        ; cmp Rq(scratch), [DWORD frame_disp!(DWORD stack_check_neg_switch) + rbp]
-        ; jg =>low_mode
-        ; sub Rq(scratch), [DWORD frame_disp!(DWORD stack_check_k) + rbp]
-        ; =>low_mode
-        ; mov [BYTE frame_disp!(stack_check) + rbp], Rq(scratch)
-    );
-}
-
 /// See [`super::insn::terminate`].
 fn terminate(out: &mut Asm, code: i8) {
     if code != SIG_EXCEEDED_MAX_INSTRUCTIONS {
@@ -211,7 +194,7 @@ impl SupportingCode {
         }
         let pc_slot = i32::try_from(host::PC_SLOT).unwrap();
         x64asm!(out
-            ; sub RTEMP, [BYTE frame_disp!(text_section) + rbp]
+            ; sub RTEMP, [DWORD frame_disp!(DWORD text_section) + rbp]
             ; shr RTEMP, 3
             ; dec RTEMP
             ; mov [rax + pc_slot], RTEMP
