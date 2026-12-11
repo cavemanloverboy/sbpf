@@ -197,13 +197,19 @@ impl AccessSize {
             .wrapping_add((self as usize).wrapping_mul(8))
     }
 
-    /// The first attempt of a load of this size.
-    pub(super) fn load_first_attempt(
+    /// Number of bytes accessed.
+    pub(super) fn len(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// The first attempt of a load of this size, for an address which is not in the translation
+    /// cache of the mapping (see [`MemoryMapping::CACHE_SETS_OFFSET`]).
+    pub(super) fn load_first_attempt_uncached(
         self,
     ) -> host_abi!(fn(&mut MemoryMapping, u64) -> HostCallResult) {
         host_abi! {
             fn load<T: Pod + Into<u64>>(memory: &mut MemoryMapping, vm_addr: u64) -> HostCallResult {
-                match memory.load_first_attempt::<T>(vm_addr) {
+                match memory.load_first_attempt_uncached::<T>(vm_addr) {
                     Some(value) => HostCallResult::ok(value),
                     None => HostCallResult::failed(),
                 }
@@ -217,11 +223,14 @@ impl AccessSize {
         }
     }
 
-    /// The first attempt of a store of this size.
-    pub(super) fn store_first_attempt(self) -> host_abi!(fn(&mut MemoryMapping, u64, u64) -> bool) {
+    /// The first attempt of a store of this size, for an address which is not in the translation
+    /// cache of the mapping (see [`MemoryMapping::CACHE_SETS_OFFSET`]).
+    pub(super) fn store_first_attempt_uncached(
+        self,
+    ) -> host_abi!(fn(&mut MemoryMapping, u64, u64) -> bool) {
         host_abi! {
             fn store<T: Pod>(memory: &mut MemoryMapping, vm_addr: u64, value: u64) -> bool {
-                memory.store_first_attempt::<T>(T::truncated_from(value), vm_addr)
+                memory.store_first_attempt_uncached::<T>(T::truncated_from(value), vm_addr)
             }
         }
         match self {
@@ -236,7 +245,7 @@ impl AccessSize {
 type DummyContextObject = crate::static_analysis::DummyContextObject;
 
 /// The second attempts of the loads and stores, for when the first one (see
-/// [`AccessSize::load_first_attempt`]) fails, as the access violation handler depends on the
+/// [`AccessSize::load_first_attempt_uncached`]) fails, as the access violation handler depends on the
 /// [`ContextObject`].
 #[repr(C)]
 pub(super) struct MemoryFunctions<C: ContextObject> {
@@ -301,7 +310,7 @@ impl MeterSlots {
 }
 
 host_abi! {
-    /// The load for when [`AccessSize::load_first_attempt`] failed.
+    /// The load for when the first attempt (see [`AccessSize::load_first_attempt_uncached`]) failed.
     fn load_slow<T: Pod + Into<u64>, C: ContextObject>(
         vm: &mut EbpfVm<C>,
         vm_addr: u64,
@@ -322,7 +331,8 @@ host_abi! {
 }
 
 host_abi! {
-    /// The store for when [`AccessSize::store_first_attempt`] failed.
+    /// The store for when the first attempt (see [`AccessSize::store_first_attempt_uncached`])
+    /// failed.
     ///
     /// Returns just the status, as there is no result.
     fn store_slow<T: Pod, C: ContextObject>(

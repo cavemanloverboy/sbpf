@@ -4895,6 +4895,284 @@ fn test_access_violation_handler() {
     }
 }
 
+declare_builtin_function!(
+    /// Changes the region at `MM_INPUT_START` behind the back of the program, like a CPI does.
+    ///
+    /// `change` 0 cuts the region down to its first `arg` bytes, 1 moves it `arg` bytes further
+    /// into its host memory and 2 makes it read-only. `route` is how the changed region gets into
+    /// the mapping: 0 for `replace_region`, 1 for `get_regions_mut` and `initialize`, 2 for a new
+    /// mapping (of the version at `sbpf_version` in `SBPFVersion::ALL`) in place of the old one.
+    SyscallChangeInputRegion,
+    fn rust(
+        context_object: &mut TestContextObject,
+        change: u64,
+        arg: u64,
+        route: u64,
+        sbpf_version: u64,
+        _arg5: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        use solana_sbpf::memory_region::MemoryMapping;
+        let mapping = &mut context_object.memory_mapping;
+        let (index, region) = mapping.find_region(ebpf::MM_INPUT_START).unwrap();
+        let mut region = region.clone();
+        let host = region.host_buffer();
+        // SAFETY: The host memory stays what the region had, or a part of it.
+        match change {
+            0 => unsafe { region.redirect(host.get(0..arg as usize).unwrap()) },
+            1 => unsafe { region.redirect(host.get(arg as usize..host.len()).unwrap()) },
+            2 => region.make_immutable(),
+            _ => unreachable!(),
+        }
+        match route {
+            0 => unsafe { mapping.replace_region(index, region) }?,
+            1 => {
+                mapping.get_regions_mut()[index] = region;
+                mapping.initialize()?;
+            }
+            2 => {
+                let mut regions = mapping.get_regions().to_vec();
+                regions[index] = region;
+                *mapping = unsafe {
+                    MemoryMapping::new(
+                        regions,
+                        &Config::default(),
+                        SBPFVersion::ALL[sbpf_version as usize],
+                    )
+                }?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(0)
+    }
+);
+
+#[test]
+fn test_region_changed_after_being_cached() {
+    // The translations which the unaligned memory mapping caches (and which the parrot memory
+    // helpers look up on their own) hold the host address, the length and the writability of a
+    // region. Every access following a change of the region must go by the changed region,
+    // whichever way the change got into the mapping. V4 has the aligned memory mapping, which
+    // caches nothing.
+    const INPUT: [u8; 16] = [
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x1f,
+    ];
+    const PRELUDE_COUNT: u64 = 10;
+    for version in [SBPFVersion::V0, SBPFVersion::V3, SBPFVersion::V4] {
+        let version_index = SBPFVersion::ALL.iter().position(|v| *v == version).unwrap();
+        let config = Config {
+            enabled_sbpf_versions: version..=version,
+            ..Config::default()
+        };
+        for (size, len) in [("b", 1usize), ("h", 2), ("w", 4), ("dw", 8)] {
+            // What the input is once the prelude below ran.
+            let mut cached = INPUT;
+            cached[8..8 + len].copy_from_slice(&0x55u64.to_le_bytes()[..len]);
+            let value_at = |offset: usize| {
+                let mut bytes = [0; 8];
+                bytes[..len].copy_from_slice(&cached[offset..offset + len]);
+                u64::from_le_bytes(bytes)
+            };
+            // The region name of the `AccessViolation` at `offset` into the input.
+            let violation = |access_type: AccessType, offset: u64, region_name: &'static str| {
+                Err((access_type, offset, region_name))
+            };
+            let load = |offset: usize| format!("ldx{size} r0, [r6+{offset}]");
+            let store_reg = |offset: usize| format!("stx{size} [r6+{offset}], r7");
+            let store_imm = |offset: usize| format!("st{size} [r6+{offset}], 0x66");
+            let (load_fault, store_fault) = (AccessType::Load, AccessType::Store);
+            // The change and its argument, the access, how many instructions of it execute
+            // (including the `exit`) and the result.
+            let mut cases = vec![
+                // Cut down to end right before the access.
+                (0, 8, load(8), 1, violation(load_fault, 8, "unallocated")),
+                (
+                    0,
+                    8,
+                    store_reg(8),
+                    1,
+                    violation(store_fault, 8, "unallocated"),
+                ),
+                (
+                    0,
+                    8,
+                    store_imm(8),
+                    1,
+                    violation(store_fault, 8, "unallocated"),
+                ),
+                (0, 8, load(8 - len), 2, Ok(value_at(8 - len))),
+                // Moved: the same guest addresses are other host addresses now.
+                (1, 4, load(0), 2, Ok(value_at(4))),
+                (1, 4, load(4), 2, Ok(value_at(8))),
+                (1, 4, store_reg(0) + "\n" + &load(0), 3, Ok(0x55)),
+                (1, 4, store_imm(4) + "\n" + &load(4), 3, Ok(0x66)),
+                (1, 4, load(12), 1, violation(load_fault, 12, "unallocated")),
+                (
+                    1,
+                    4,
+                    store_reg(12),
+                    1,
+                    violation(store_fault, 12, "unallocated"),
+                ),
+                // Read-only.
+                (2, 0, load(8), 2, Ok(0x55)),
+                (2, 0, store_reg(8), 1, violation(store_fault, 8, "input")),
+                (2, 0, store_imm(8), 1, violation(store_fault, 8, "input")),
+                // Likewise, once the load has put the read-only region into the cache.
+                (
+                    2,
+                    0,
+                    load(8) + "\n" + &store_reg(8),
+                    2,
+                    violation(store_fault, 8, "input"),
+                ),
+                (
+                    2,
+                    0,
+                    load(8) + "\n" + &store_imm(8),
+                    2,
+                    violation(store_fault, 8, "input"),
+                ),
+            ];
+            if len > 1 {
+                // Cut down to end in the middle of the access.
+                let end = 8 + len as u64 - 1;
+                cases.extend([
+                    (0, end, load(8), 1, violation(load_fault, 8, "input")),
+                    (0, end, store_reg(8), 1, violation(store_fault, 8, "input")),
+                    (0, end, store_imm(8), 1, violation(store_fault, 8, "input")),
+                ]);
+                // Likewise, once the byte load has put the shorter region into the cache.
+                let cache = "ldxb r0, [r6+8]\n".to_string();
+                cases.extend([
+                    (
+                        0,
+                        end,
+                        cache.clone() + &load(8),
+                        2,
+                        violation(load_fault, 8, "input"),
+                    ),
+                    (
+                        0,
+                        end,
+                        cache.clone() + &store_reg(8),
+                        2,
+                        violation(store_fault, 8, "input"),
+                    ),
+                    (
+                        0,
+                        end,
+                        cache.clone() + &store_imm(8),
+                        2,
+                        violation(store_fault, 8, "input"),
+                    ),
+                ]);
+            }
+            for (change, arg, access, count, expected) in cases {
+                for route in 0..3 {
+                    // The first load puts the region into the cache, where the accesses after it
+                    // find it.
+                    let source = format!(
+                        "
+                        mov64 r6, r1
+                        ldx{size} r7, [r6+0]
+                        stx{size} [r6+8], r7
+                        st{size} [r6+8], 0x55
+                        ldx{size} r7, [r6+8]
+                        mov64 r1, {change}
+                        mov64 r2, {arg}
+                        mov64 r3, {route}
+                        mov64 r4, {version_index}
+                        syscall change_input_region
+                        {access}
+                        exit"
+                    );
+                    let mut loader = BuiltinProgram::new_loader(config.clone());
+                    SyscallChangeInputRegion::register(&mut loader, "change_input_region").unwrap();
+                    #[allow(unused_mut)]
+                    let mut executable = assemble(&source, Arc::new(loader)).unwrap();
+                    let mut input = INPUT;
+                    let expected = match expected {
+                        Ok(value) => ProgramResult::Ok(value),
+                        Err((access_type, offset, region_name)) => {
+                            ProgramResult::Err(EbpfError::AccessViolation(
+                                access_type,
+                                ebpf::MM_INPUT_START + offset,
+                                len as u64,
+                                region_name,
+                            ))
+                        }
+                    };
+                    test_interpreter_and_jit!(
+                        executable,
+                        &raw mut input[..],
+                        TestContextObject::new(PRELUDE_COUNT + count),
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_access_violation_handler_changes_cached_region() {
+    use solana_sbpf::test_utils::run_program;
+    use std::{cell::RefCell, rc::Rc};
+
+    const HANDLER_COST: u64 = 10;
+    // The input region is read-only and in the cache of the unaligned memory mapping by the time
+    // the store to it invokes the handler, which redirects the region to a longer, writable copy
+    // with other contents (as a copy on write of account data does). Everything after that must
+    // access the copy.
+    let input = [0xAAu8; 8];
+    for version in [SBPFVersion::V0, SBPFVersion::V3, SBPFVersion::V4] {
+        let config = Config {
+            enabled_sbpf_versions: version..=version,
+            ..Config::default()
+        };
+        test_interpreter_and_jit_asm!(
+            "
+            ldxb r7, [r1+0]
+            stb [r1+1], 0x11
+            ldxb r0, [r1+0]
+            ldxb r2, [r1+1]
+            lsh64 r0, 8
+            or64 r0, r2
+            stxb [r1+2], r7
+            ldxb r2, [r1+2]
+            lsh64 r0, 8
+            or64 r0, r2
+            ldxb r2, [r1+15]
+            lsh64 r0, 8
+            or64 r0, r2
+            exit",
+            config,
+            &raw const input[..],
+            TestContextObject::new(14 + HANDLER_COST),
+            ProgramResult::Ok(0x5511AA77),
+            run => |executable, context_object, mut input_region, mode| {
+                let mut copy = vec![0x55u8; 16];
+                copy[15] = 0x77;
+                let copy = Rc::new(RefCell::new(copy));
+                input_region.access_violation_handler_payload = Some(0);
+                run_program(
+                    executable,
+                    context_object,
+                    vec![input_region],
+                    Some(Box::new(move |context_object, region, _, _, _, _| {
+                        context_object.consume(HANDLER_COST);
+                        // SAFETY: `copy` is kept alive by the handler for as long as the
+                        // mapping is.
+                        unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
+                    })),
+                    mode,
+                )
+            },
+        );
+    }
+}
+
 #[test]
 fn test_err_callx_oob_and_call_depth_exceeded() {
     for &sbpf_version in SBPFVersion::ALL {
