@@ -321,6 +321,100 @@ fn bench_mapping_8_byte_store(c: &mut Criterion) {
     do_bench_mapping_operation(c, "bench_mapping_8_byte_store", MemoryOperation::Store(42))
 }
 
+/// Regions laid out like those of a program with 30 accounts whose data is mapped directly:
+/// rodata, stack, heap, then a metadata and a data region per account and the instruction data.
+fn generate_account_memory_regions() -> Vec<MemoryRegion> {
+    const NUM_ACCOUNTS: u64 = 30;
+    const META_LEN: usize = 96;
+    const DATA_LEN: usize = 1024 + 10240;
+    let region =
+        |len: usize, vm_addr: u64| MemoryRegion::new(&raw mut *vec![0u8; len].leak(), vm_addr);
+    let mut memory_regions = vec![
+        region(4096, 0),
+        region(4096, 0x200000000),
+        region(32768, 0x300000000),
+    ];
+    let mut vm_addr = 0x400000000;
+    for _ in 0..NUM_ACCOUNTS {
+        for len in [META_LEN, DATA_LEN] {
+            memory_regions.push(region(len, vm_addr));
+            vm_addr += len as u64;
+        }
+    }
+    memory_regions.push(region(64, vm_addr));
+    memory_regions
+}
+
+fn account_memory_mapping() -> MemoryMapping {
+    let config = Config {
+        aligned_memory_mapping: false,
+        ..Config::default()
+    };
+    unsafe { MemoryMapping::new(generate_account_memory_regions(), &config, SBPFVersion::V3) }
+        .unwrap()
+}
+
+/// Loads from the data regions of `$n` accounts in turn, with a store to the stack in between.
+macro_rules! bench_account_round_robin {
+    ($name:ident, $n:expr) => {
+        fn $name(c: &mut Criterion) {
+            let mut memory_mapping = account_memory_mapping();
+            let data_addrs = (0..$n)
+                .map(|account| 0x400000000u64 + (account * 30 / 16) * (96 + 11264) + 96 + 8)
+                .collect::<Vec<u64>>();
+            let load: for<'a> fn(&'a mut _, _) -> _ =
+                hint::black_box(MemoryMapping::load_first_attempt::<u64>);
+            let store: for<'a> fn(&'a mut _, _, _) -> _ =
+                hint::black_box(MemoryMapping::store_first_attempt::<u64>);
+            let mut index = 0;
+            c.bench_function(stringify!($name), |b| {
+                b.iter(|| {
+                    index = (index + 1) % data_addrs.len();
+                    let value = load(&mut memory_mapping, hint::black_box(data_addrs[index]));
+                    store(
+                        &mut memory_mapping,
+                        value.unwrap(),
+                        hint::black_box(0x200000000 + 0x800),
+                    )
+                })
+            });
+        }
+    };
+}
+bench_account_round_robin!(bench_account_round_robin_01_unaligned, 1);
+bench_account_round_robin!(bench_account_round_robin_03_unaligned, 3);
+bench_account_round_robin!(bench_account_round_robin_08_unaligned, 8);
+bench_account_round_robin!(bench_account_round_robin_16_unaligned, 16);
+
+/// Creates and initializes the memory mapping of a program with 30 accounts.
+fn bench_account_mapping_new_unaligned(c: &mut Criterion) {
+    let memory_regions = generate_account_memory_regions();
+    let config = Config {
+        aligned_memory_mapping: false,
+        ..Config::default()
+    };
+    c.bench_function("bench_account_mapping_new_unaligned", |b| {
+        b.iter(|| {
+            unsafe { MemoryMapping::new(memory_regions.clone(), &config, SBPFVersion::V3) }.unwrap()
+        })
+    });
+}
+
+/// Replaces an account data region, followed by an access to it.
+fn bench_account_mapping_replace_region_unaligned(c: &mut Criterion) {
+    let mut memory_mapping = account_memory_mapping();
+    let (index, region) = memory_mapping
+        .find_region(0x400000000 + 96)
+        .map(|(index, region)| (index, region.clone()))
+        .unwrap();
+    c.bench_function("bench_account_mapping_replace_region_unaligned", |b| {
+        b.iter(|| {
+            unsafe { memory_mapping.replace_region(index, region.clone()) }.unwrap();
+            memory_mapping.load_first_attempt::<u64>(hint::black_box(0x400000000 + 96))
+        })
+    });
+}
+
 criterion_group!(
     benches,
     bench_randomized_access_with_0001_entry_aligned,
@@ -363,5 +457,11 @@ criterion_group!(
     bench_mapping_8_byte_map,
     bench_mapping_8_byte_load,
     bench_mapping_8_byte_store,
+    bench_account_round_robin_01_unaligned,
+    bench_account_round_robin_03_unaligned,
+    bench_account_round_robin_08_unaligned,
+    bench_account_round_robin_16_unaligned,
+    bench_account_mapping_new_unaligned,
+    bench_account_mapping_replace_region_unaligned,
 );
 criterion_main!(benches);
