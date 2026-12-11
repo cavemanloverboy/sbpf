@@ -11,8 +11,10 @@ use std::convert::TryFrom;
 /// needs (`templates_fit_max_relocations` checks both directions).
 pub(in crate::codegen) const MAX_RELOCATIONS: usize = if cfg!(feature = "tracer") { 5 } else { 4 };
 
+/// The longest templates are those of the stores of an immediate, see `insn::inline_access`. The
+/// `tracer` feature prepends a call to every template.
 pub(in crate::codegen) const MAX_JIT_TEMPLATE_SIZE: usize =
-    if cfg!(feature = "tracer") { 64 } else { 48 };
+    if cfg!(feature = "tracer") { 88 } else { 72 };
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
@@ -29,6 +31,19 @@ pub(in crate::codegen) enum TemplateRelocationKind {
     SigInvalidInsn,
     /// `jmp ->sig_meter_exceeded`.
     SigMeterExceeded,
+    /// The offset field of a load or a store, sign extended, plus [`mem_offset_key`].
+    ///
+    /// The offsets are chosen by the program, so they do not make it into the machine code as
+    /// they are. The code that uses the field makes up for the key with what it takes from the
+    /// `Frame`, see `Frame::cache_memory`.
+    MemOffset,
+}
+
+/// The key of [`TemplateRelocationKind::MemOffset`] for a program with the given
+/// `JitProgram::random_key`.
+pub(in crate::codegen) fn mem_offset_key(random_key: u32) -> u64 {
+    // The offsets are within `i16`, and the key is below 2^28, so that the sum fits the field.
+    u64::from(random_key)
 }
 
 /// A relocation that can only be resolved once the template is instantiated for a specific eBPF
@@ -76,7 +91,7 @@ impl TemplateRelocation {
             TemplateRelocationKind::TakenBranch
             | TemplateRelocationKind::SigInvalidInsn
             | TemplateRelocationKind::SigMeterExceeded => true,
-            TemplateRelocationKind::InsnOffset => false,
+            TemplateRelocationKind::InsnOffset | TemplateRelocationKind::MemOffset => false,
         };
         assert!(
             match patch.relocation.kind() {
@@ -126,6 +141,9 @@ impl TemplateRelocation {
             TemplateRelocationKind::InsnOffset => (at.pc as i64)
                 .wrapping_mul(ebpf::INSN_SIZE as i64)
                 .wrapping_sub(at.random_key as u64 as i64),
+            TemplateRelocationKind::MemOffset => {
+                i64::from(at.off).wrapping_add(mem_offset_key(at.random_key) as i64)
+            }
             TemplateRelocationKind::TakenBranch => {
                 // The verifier rejects invalid jump offsets, but checking them is cheap.
                 let target = at

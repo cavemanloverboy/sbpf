@@ -128,6 +128,10 @@ impl Generator for JITGenerator<'_> {
     fn meter_checked(&mut self) {
         self.template.layout.checks_meter = true;
     }
+
+    fn is_template(&self) -> bool {
+        true
+    }
 }
 
 // TODO: when dynasm supports const codegen, we can make these be generated at compile time into an
@@ -178,6 +182,17 @@ mod tests {
                 .layouts
                 .iter()
                 .any(|layout| usize::from(layout.num_relocations) == arch::MAX_RELOCATIONS));
+        }
+    }
+
+    /// Likewise for `MAX_JIT_TEMPLATE_SIZE`, which every template is copied up to: the longest
+    /// template must not leave more than the last 8 bytes of it unused.
+    #[test]
+    fn templates_fit_max_size() {
+        for &version in SBPFVersion::ALL {
+            let templates = jit_templates(version);
+            let longest = templates.layouts.iter().map(|layout| layout.len()).max();
+            assert!(longest.unwrap() + 8 > MAX_JIT_TEMPLATE_SIZE);
         }
     }
 }

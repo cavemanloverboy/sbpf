@@ -407,3 +407,62 @@ impl<const SIZE: usize> TemplateBuilder<'_, SIZE> {
         self.layout.bytes = self.layout.bytes.checked_add(1).unwrap();
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::codegen::generate::jit_templates;
+    use crate::program::SBPFVersion;
+
+    /// The offsets of the loads and stores are chosen by the program, so they must only make it
+    /// into the machine code with the key of the program added.
+    #[test]
+    fn memory_offsets_are_keyed() {
+        fn contains(code: &[u8], value: i32) -> bool {
+            code.windows(4).any(|window| window == value.to_le_bytes())
+        }
+        const OFF: i16 = 0x1234;
+        const KEY: u32 = 0x0abc_0000;
+        for &version in SBPFVersion::ALL {
+            let templates = jit_templates(version);
+            let (load, store_imm, store_reg) = if version.move_memory_instruction_classes() {
+                (ebpf::LD_8B_REG, ebpf::ST_8B_IMM, ebpf::ST_8B_REG)
+            } else {
+                (ebpf::LD_DW_REG, ebpf::ST_DW_IMM, ebpf::ST_DW_REG)
+            };
+            for op in [load, store_imm, store_reg] {
+                // Through `r10` and through another register.
+                for (dst, src) in [(1, 10), (10, 1), (1, 2)] {
+                    let opcode = TemplateOpcode(u16::from(op) | dst << 8 | src << 12);
+                    if opcode.is_invalid(version) {
+                        continue;
+                    }
+                    let instantiate = |off: i16, random_key: u32| {
+                        let mut text = vec![0; 2 * arch::MAX_JIT_TEMPLATE_SIZE];
+                        let mut at = Instantiation {
+                            pc_section: &[],
+                            island: templates.island_at(0),
+                            position: 0,
+                            pc: 0,
+                            off,
+                            random_key,
+                        };
+                        templates.emit(&mut text, &mut at, opcode.index());
+                        text.truncate(at.position);
+                        text
+                    };
+                    let code = instantiate(OFF, KEY);
+                    assert!(!contains(&code, i32::from(OFF)));
+                    assert!(!contains(&code, i32::from(OFF) + 1));
+                    // The field is there, and nothing else depends on the offset.
+                    let keyed = i32::from(OFF) + KEY as i32;
+                    assert!(contains(&code, keyed) || contains(&code, keyed + 1));
+                    let other = instantiate(OFF + 0x100, KEY);
+                    assert_eq!(code.len(), other.len());
+                    let differing = code.iter().zip(&other).filter(|(a, b)| a != b).count();
+                    assert!((1..=2).contains(&differing), "{}", differing);
+                }
+            }
+        }
+    }
+}

@@ -228,4 +228,9 @@ pub(super) trait Generator {
 
     /// The code generated so far checks the instruction meter.
     fn meter_checked(&mut self);
+
+    /// Whether the code is a template, each copy of which runs a single instruction that
+    /// `template_reloc` has patched its fields for. Otherwise the code runs every instruction
+    /// with its opcode, and has to read their fields as it runs.
+    fn is_template(&self) -> bool;
 }

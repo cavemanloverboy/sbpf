@@ -136,6 +136,7 @@ pub(super) use insn::{
     aux_template, bpf_insn, interpreter_dispatch, interpreter_taken_branch, island,
     jit_taken_branch,
 };
+use relocation::mem_offset_key;
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
@@ -193,8 +194,8 @@ pub(super) fn map_interpreter(len: usize) -> Mapping {
     Mapping::sub2g(len)
 }
 
-/// The interpreter steps are 128 bytes.
-pub(super) const INTERPRETER_STEP_SIZE_LOG2: u8 = 7;
+/// The interpreter steps are 128 bytes, which the tracing of the `tracer` feature does not fit in.
+pub(super) const INTERPRETER_STEP_SIZE_LOG2: u8 = if cfg!(feature = "tracer") { 8 } else { 7 };
 
 /// `int3`, to fill the unused space of the interpreter steps.
 pub(super) const TRAP_FILL: u8 = 0xcc;

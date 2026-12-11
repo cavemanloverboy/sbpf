@@ -146,6 +146,10 @@ impl Generator for InterpreterGenerator {
     fn meter_checked(&mut self) {
         // Intentionally empty: every step checks the meter.
     }
+
+    fn is_template(&self) -> bool {
+        false
+    }
 }
 
 static INTERPRETERS: [LazyLock<Interpreter>; 5] = [

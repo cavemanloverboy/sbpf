@@ -104,10 +104,12 @@ impl MemoryHelpers {
             ; add rsi, rdx
             ; mov rdi, [DWORD frame_disp!(DWORD vm) + rbp]
             ; lea rdx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
-            ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
+            ; mov rax, [DWORD frame_disp!(DWORD memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
+            // The access violation handler may have changed the memory mapping.
+            ; call ->refresh_memory
             ; cmp dl, HostCallStatus::Ok as i8
             ;; pop_after_sysv64_call(out)
             // SUBTLE: same as on the fast path.
@@ -167,10 +169,12 @@ impl MemoryHelpers {
             ; add rsi, rdi
             ; mov rdi, [DWORD frame_disp!(DWORD vm) + rbp]
             ; lea rcx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
-            ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
+            ; mov rax, [DWORD frame_disp!(DWORD memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
+            // The access violation handler may have changed the memory mapping.
+            ; call ->refresh_memory
             ; cmp al, HostCallStatus::Ok as i8
             ;; pop_after_sysv64_call(out)
             ; jne =>failed

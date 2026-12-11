@@ -10,6 +10,7 @@ use crate::codegen::{
     SIG_DIVIDE_OVERFLOW, SIG_INVALID_INSN, SIG_PROGRAM_RESULT,
 };
 use crate::memory_management::{Mapping, ReadExecute};
+use crate::memory_region::MemoryMapping;
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler};
 use std::sync::LazyLock;
@@ -74,6 +75,7 @@ impl SupportingCode {
         let trace = Self::trace(&mut out, base);
         let entry_point = entry::entry_point(&mut out, base);
         let divide = DivideHelpers::generate(&mut out, base);
+        Self::refresh_memory(&mut out);
         let code = out
             .finalize()
             .expect("failed to resolve the supporting code");
@@ -114,6 +116,63 @@ impl SupportingCode {
             ;; terminate(out, SIG_EXCEEDED_MAX_INSTRUCTIONS)
         );
     }
+}
+
+impl SupportingCode {
+    /// Where the supporting functions call right after a host function that may have changed
+    /// the memory mapping has returned (the syscalls and the access violation handler), so that
+    /// [`entry::Frame`] never describes anything but the current state of the mapping while the
+    /// guest code runs.
+    ///
+    /// Expects the stack to be aligned for a call at the call site, and `r10` to be the frame
+    /// pointer of the current call depth. Preserves `rax` and `rdx` (the result of the host
+    /// function) and what a `sysv64` function preserves. Clobbers `RTEMP`.
+    fn refresh_memory(out: &mut Asm) {
+        let stale = out.new_dynamic_label();
+        let generation = i32::try_from(MemoryMapping::GENERATION_OFFSET).unwrap();
+        let frame_size = i32::try_from(std::mem::size_of::<entry::Frame>()).unwrap();
+        x64asm!(out
+            ; .align 16
+            ; ->refresh_memory:
+            ; mov RTEMP, [DWORD frame_disp!(DWORD memory) + rbp]
+            ; mov RTEMP, [RTEMP + generation]
+            ; cmp RTEMP, [DWORD frame_disp!(DWORD memory_generation) + rbp]
+            ; jne =>stale
+            ; ret
+
+            ; =>stale
+            ; push rax
+            ; push rdx
+            // Realign the stack: the return address and the two pushes.
+            ; sub rsp, 8
+            ; lea rdi, [rbp + frame_size.wrapping_neg()]
+            ; mov rsi, R10
+            ; mov rax, QWORD entry::refresh_memory_cache as *const u8 as i64
+            ;; debug_assert_sysv64_call_stack_alignment(out)
+            ; call rax
+            ; add rsp, 8
+            ; pop rdx
+            ; pop rax
+            ; ret
+        );
+    }
+}
+
+/// Set [`entry::Frame::stack_check`] for the frame pointer in `r10`, which the generated code
+/// must do whenever it moves `r10`.
+///
+/// Clobbers `scratch`. Keep in sync with `FastStackAccess::check`.
+fn recompute_stack_check(out: &mut Asm, scratch: u8) {
+    let low_mode = out.new_dynamic_label();
+    x64asm!(out
+        ; mov Rq(scratch), [DWORD frame_disp!(DWORD stack_check_origin) + rbp]
+        ; sub Rq(scratch), R10
+        ; cmp Rq(scratch), [DWORD frame_disp!(DWORD stack_check_neg_switch) + rbp]
+        ; jg =>low_mode
+        ; sub Rq(scratch), [DWORD frame_disp!(DWORD stack_check_k) + rbp]
+        ; =>low_mode
+        ; mov [BYTE frame_disp!(stack_check) + rbp], Rq(scratch)
+    );
 }
 
 /// See [`super::insn::terminate`].

@@ -1808,7 +1808,10 @@ mod test {
                 });
             match expected_region {
                 Some((expected_host_start, expected_len)) if expected_len > 0 => {
-                    assert_eq!((host_start, direct_len), (expected_host_start, expected_len));
+                    assert_eq!(
+                        (host_start, direct_len),
+                        (expected_host_start, expected_len)
+                    );
                 }
                 _ => assert_eq!(direct_len, 0),
             }
